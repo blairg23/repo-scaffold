@@ -307,6 +307,26 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _dispatch_push(ns: argparse.Namespace) -> int:
+    """`push`: one branch to origin, never the default branch."""
+    from .push_ops import push_branch
+
+    target = Path(ns.path).resolve()
+    cp = push_branch(
+        target,
+        _token_for_auth_path(target) or None,
+        branch=ns.branch,
+        set_upstream=ns.set_upstream,
+        allow_default=ns.allow_default,
+        dry_run=ns.dry_run,
+    )
+    if cp.returncode != 0:
+        print(f"Error: {cp.stderr.strip()}", file=sys.stderr)
+        return cp.returncode
+    print(cp.stdout.strip())
+    return 0
+
+
 def _resolve_repo_targets(
     ns: argparse.Namespace,
 ) -> tuple[list[tuple[str, Path]], str | None]:
@@ -990,6 +1010,33 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     repo_pull_cmd.add_argument("--path", required=True, help="Local checkout to pull")
+
+    push_cmd = subparsers.add_parser(
+        "push",
+        help="Push one branch to origin (refuses the default branch, never forces)",
+    )
+    push_cmd.add_argument("--path", required=True, help="Local checkout to push from")
+    push_cmd.add_argument(
+        "--branch", default=None, help="Local branch to push (default: current branch)"
+    )
+    push_cmd.add_argument(
+        "--set-upstream",
+        action="store_true",
+        help="Make the local branch track the pushed branch",
+    )
+    push_cmd.add_argument(
+        "--allow-default",
+        action="store_true",
+        help=(
+            "Allow pushing the default branch; also needs allow_default_push "
+            "set to true for the repo in the local registry"
+        ),
+    )
+    push_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the target and the commits that would be pushed, push nothing",
+    )
 
     sync_cmd = subparsers.add_parser(
         "sync",
@@ -1991,6 +2038,7 @@ def _normalize_argv(argv: list[str] | None) -> list[str]:
         "pr",
         "branch",
         "auth",
+        "push",
         "workspace",
         "repo",
         "sync",
@@ -2762,6 +2810,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"Archived {ns.repo}.")
         return 0
+
+    if ns.mode == "push":
+        return _dispatch_push(ns)
 
     if ns.mode == "repo" and ns.repo_command in {"clone", "pull"}:
         return _dispatch_repo_sync(ns)

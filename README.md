@@ -374,6 +374,32 @@ or another synced folder.
 
 ---
 
+### `push`
+
+Push one branch to `origin`. Use this instead of raw `git push`: nothing goes straight to
+the default branch, every change goes through a branch and a PR.
+
+```bash
+poetry run repo-scaffold push --path DIR [--branch BRANCH] [--set-upstream] [--dry-run]
+```
+
+- prints the resolved repo, branch, commit and remote URL before sending anything
+- refuses the default branch with exit code 2. The default branch is read live from GitHub,
+  and `main` and `master` are always refused. Create a branch with `branch create`, push it,
+  then open a PR with `pr create`
+- never force-pushes, and never pushes tags or submodules. Git's `pre-push` hook still runs
+- `--dry-run` lists the commits that would be pushed and pushes nothing
+- refuses a remote that isn't a plain github.com URL, including one with a token in it
+- `--path` must be the checkout's top folder, so a stray subfolder can't push its parent repo
+- auth works like `repo clone`/`repo pull`: the token stays in memory. With a token, an SSH
+  `origin` is pushed over HTTPS for that one command; without one, `origin` is used as is
+
+`--allow-default` lifts the default-branch refusal, but only if the repo's entry in the local
+registry (`.repo-scaffold/registry.json`) also has `"allow_default_push": true`. No command
+sets that value; edit the file by hand.
+
+---
+
 ### `delete`
 
 Delete matching GitHub repositories (safe default: preview only).

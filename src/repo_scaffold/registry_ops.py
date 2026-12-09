@@ -27,6 +27,8 @@ class RegistryEntry:
     repo: str
     local_path: str
     notes: str = ""
+    # Permits `push --allow-default`. Only set by editing registry.json by hand.
+    allow_default_push: bool = False
 
 
 def _repo_root() -> Path:
@@ -102,6 +104,7 @@ def load_registry(
             repo=repo,
             local_path=str(data.get("local_path", "")),
             notes=str(data.get("notes", "")),
+            allow_default_push=data.get("allow_default_push") is True,
         )
     return entries
 
@@ -109,10 +112,11 @@ def load_registry(
 def save_registry(entries: dict[str, RegistryEntry], path: Path | None = None) -> None:
     target = path or registry_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        repo: {"local_path": entry.local_path, "notes": entry.notes}
-        for repo, entry in entries.items()
-    }
+    payload: dict[str, dict[str, str | bool]] = {}
+    for repo, entry in entries.items():
+        payload[repo] = {"local_path": entry.local_path, "notes": entry.notes}
+        if entry.allow_default_push:
+            payload[repo]["allow_default_push"] = True
     target.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -126,7 +130,13 @@ def register_repo(
 ) -> RegistryEntry:
     entries = load_registry(path)
     resolved_path = str(Path(local_path).resolve())
-    entry = RegistryEntry(repo=repo, local_path=resolved_path, notes=notes)
+    existing = entries.get(repo)
+    entry = RegistryEntry(
+        repo=repo,
+        local_path=resolved_path,
+        notes=notes,
+        allow_default_push=existing.allow_default_push if existing else False,
+    )
     entries[repo] = entry
     save_registry(entries, path)
     return entry
