@@ -46,6 +46,10 @@ def clone_url(repo: str) -> str:
     return f"https://{GITHUB_HOST}/{repo}.git"
 
 
+def _basic_credential(token: str) -> str:
+    return base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+
+
 def git_env(token: str | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for one non-interactive git call.
 
@@ -65,7 +69,7 @@ def git_env(token: str | None, base: Mapping[str, str] | None = None) -> dict[st
 
     entries: list[tuple[str, str]] = [("credential.helper", "")]
     if token:
-        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        basic = _basic_credential(token)
         entries.append(
             (
                 f"http.https://{GITHUB_HOST}/.extraheader",
@@ -98,10 +102,14 @@ def _git(
 
 
 def _scrub(text: str, token: str | None) -> str:
-    """Belt and braces: git does not echo extra headers, but never risk it."""
+    """Remove the token, both raw and in the base64 form git gets in its env.
+
+    Git does not echo extra headers, but a hook can print its environment.
+    """
     text = text.strip()
     if token:
-        text = text.replace(token, "***")
+        for secret in (_basic_credential(token), token):
+            text = text.replace(secret, "***")
     return text
 
 

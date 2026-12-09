@@ -35,6 +35,22 @@ _GITHUB_URL = re.compile(
     rf"|ssh://git@{re.escape(GITHUB_HOST)}/)"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
 )
+# Inherited variables that make git use another repo than the one at --path.
+# Git sets some of them for hooks, so a push started from a hook has them too.
+_REPO_ENV = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
 
 
 @dataclass(frozen=True)
@@ -53,8 +69,13 @@ def parse_github_repo(url: str) -> str | None:
 
 
 def push_env(token: str | None) -> dict[str, str]:
-    """`git_env`, plus SSH-to-HTTPS rewriting of GitHub remotes with a token."""
+    """`git_env` without inherited repo variables, plus the SSH-to-HTTPS rewrite.
+
+    The rewrite of GitHub remotes only applies with a token.
+    """
     env = git_env(token)
+    for name in _REPO_ENV:
+        env.pop(name, None)
     if token:
         start = int(env["GIT_CONFIG_COUNT"])
         for offset, prefix in enumerate(_SSH_PREFIXES):
@@ -230,7 +251,10 @@ def push_branch(
     cp = _run([*args, "origin", f"{ref}:{ref}"], worktree, token)
     if cp.returncode != 0:
         return _err(f"git push failed: {_scrub(cp.stderr, token)}")
-    return _ok(f"Pushed {branch} to {repo}")
+    # Git reports warnings on stderr even on success, such as an ignored hook.
+    done = _ok(f"Pushed {branch} to {repo}")
+    done.stderr = _scrub(cp.stderr, token)
+    return done
 
 
 def _refuse_default(branch: str, repo: str) -> subprocess.CompletedProcess[str]:

@@ -323,6 +323,8 @@ def _dispatch_push(ns: argparse.Namespace) -> int:
     if cp.returncode != 0:
         print(f"Error: {cp.stderr.strip()}", file=sys.stderr)
         return cp.returncode
+    if cp.stderr.strip():
+        print(cp.stderr.strip(), file=sys.stderr)
     print(cp.stdout.strip())
     return 0
 

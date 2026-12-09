@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -254,6 +255,69 @@ def test_pre_push_hook_still_runs(work: Path, bare: Path, tmp_path: Path) -> Non
     cp = push_branch(work, None)
     assert cp.returncode == 1 and "blocked-by-hook" in cp.stderr
     assert "feat/x" not in _heads(bare)
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_hook_output_never_shows_the_token(
+    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_text(f"#!/bin/sh\nenv >&2\nexit {exit_code}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    _git("config", "core.hooksPath", str(hooks), cwd=work)
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+
+    cp = push_branch(work, TOKEN)
+    assert cp.returncode == exit_code
+    assert "AUTHORIZATION: basic ***" in cp.stderr and "GH_TOKEN=***" in cp.stderr
+    assert TOKEN not in cp.stderr
+    encoded = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
+    assert encoded not in cp.stderr
+
+
+def test_success_shows_git_warnings(
+    work: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "pre-push").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (hooks / "pre-push").chmod(0o644)
+    _git("config", "core.hooksPath", str(hooks), cwd=work)
+    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p: "")
+
+    assert main(["push", "--path", str(work)]) == 0
+    captured = capsys.readouterr()
+    assert "hook was ignored" in captured.err
+    assert "Pushed feat/x" in captured.out
+
+
+def test_inherited_repo_variables_are_ignored(
+    work: Path, bare: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decoy = tmp_path / "decoy"
+    _git("clone", "-q", str(bare), str(decoy), cwd=tmp_path)
+    _git("switch", "-q", "-c", "feat/decoy", cwd=decoy)
+    head = _git("rev-parse", "HEAD", cwd=work)
+    for name, value in {
+        "GIT_DIR": decoy / ".git",
+        "GIT_WORK_TREE": work,
+        "GIT_COMMON_DIR": decoy / ".git",
+        "GIT_OBJECT_DIRECTORY": decoy / ".git" / "objects",
+        "GIT_INDEX_FILE": decoy / ".git" / "index",
+    }.items():
+        monkeypatch.setenv(name, str(value))
+    cp = push_branch(work, None)
+    for name in push_ops._REPO_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    assert cp.returncode == 0, cp.stderr
+    assert _heads(bare)["feat/x"] == head
+    assert "feat/decoy" not in _heads(bare)
 
 
 def test_bad_input_is_refused(work: Path, tmp_path: Path) -> None:

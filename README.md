@@ -387,7 +387,10 @@ poetry run repo-scaffold push --path DIR [--branch BRANCH] [--set-upstream] [--d
 - refuses the default branch with exit code 2. The default branch is read live from GitHub,
   and `main` and `master` are always refused. Create a branch with `branch create`, push it,
   then open a PR with `pr create`
-- never force-pushes, and never pushes tags or submodules. Git's `pre-push` hook still runs
+- never force-pushes, and never pushes tags or submodules. Git's `pre-push` hook still runs,
+  and git's own messages are shown with the token removed
+- ignores inherited `GIT_DIR`, `GIT_WORK_TREE` and similar variables, so only `--path` decides
+  which repo is pushed
 - `--dry-run` lists the commits that would be pushed and pushes nothing
 - refuses a remote that isn't a plain github.com URL, including one with a token in it
 - `--path` must be the checkout's top folder, so a stray subfolder can't push its parent repo
