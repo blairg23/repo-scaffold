@@ -219,6 +219,19 @@ def test_dry_run_says_when_remote_is_unknown_locally(
     assert "commits: unknown" in lines[1]
 
 
+def test_dry_run_new_branch_when_default_moved(
+    work: Path, bare: Path, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    _git("clone", "-q", str(bare), str(other), cwd=tmp_path)
+    _commit(other, "trunk moved")
+    _git("push", "-q", "origin", "trunk", cwd=other)
+    lines: list[str] = []
+    assert push_branch(work, None, dry_run=True, out=lines.append).returncode == 0
+    assert "up to 1 new; trunk has moved to" in lines[1]
+    assert "feature work" in lines[1] and "base" not in lines[1]
+
+
 def test_never_forces(work: Path, bare: Path) -> None:
     push_branch(work, None)
     before = _heads(bare)

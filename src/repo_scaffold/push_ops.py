@@ -114,9 +114,18 @@ def _describe_commits(
         log_range = [ref]
         summary = "new branch on an empty remote"
     elif _run(["cat-file", "-e", f"{base}^{{commit}}"], worktree, token).returncode:
-        return (
-            f"commits: unknown, {label} is at {base[:7]} which is not in this "
-            "checkout; pull first"
+        if on_remote:
+            return (
+                f"commits: unknown, {label} is at {base[:7]} which is not in this "
+                "checkout; pull first"
+            )
+        # The default branch moved since the last fetch. Compare with what this
+        # checkout last saw on origin, which can only list too many commits.
+        log_range = [ref, "--not", "--remotes=origin"]
+        count = _run(["rev-list", "--count", *log_range], worktree, token)
+        summary = (
+            f"up to {count.stdout.strip()} new; {state.default_branch} has moved to "
+            f"{base[:7]} since the last fetch"
         )
     else:
         counts = _run(
