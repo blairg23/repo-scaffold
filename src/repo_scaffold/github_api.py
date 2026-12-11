@@ -41,9 +41,43 @@ def _err(stderr: str, returncode: int = 1) -> subprocess.CompletedProcess[str]:
 # ---------------------------------------------------------------------------
 
 
-def resolve_token(env: dict[str, str] | None = None) -> str | None:
+# Keys that cli._seed_env_from_dotenv copied from a .env file into os.environ.
+# A GH_TOKEN in this set came from .env, not from the caller, so it must not
+# beat an owner-specific token from the real environment (RS#365).
+DOTENV_SEEDED_KEYS: set[str] = set()
+
+
+def owner_token_keys(owner: str | None) -> tuple[str, ...]:
+    """Env names holding the fine-grained PAT for one resource owner (RS#365).
+
+    Owner ``enkithoth`` -> ``GITHUB_TOKEN_ENKITHOTH`` / ``GH_TOKEN_ENKITHOTH``.
+    """
+    if not owner:
+        return ()
+    suffix = re.sub(r"[^A-Z0-9]", "_", owner.strip().upper())
+    if not suffix:
+        return ()
+    return (f"GH_TOKEN_{suffix}", f"GITHUB_TOKEN_{suffix}")
+
+
+def owner_of(repo: str | None) -> str | None:
+    """``owner/name`` -> ``owner``; anything else -> None."""
+    if not repo or "/" not in repo:
+        return None
+    owner = repo.split("/", 1)[0].strip()
+    return owner or None
+
+
+def resolve_token(
+    env: dict[str, str] | None = None, owner: str | None = None
+) -> str | None:
+    """GH_TOKEN, then the owner's token, then GITHUB_TOKEN / github_token."""
     src = env if env is not None else dict(os.environ)
-    return src.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("github_token")
+    for key in ("GH_TOKEN", *owner_token_keys(owner), "GITHUB_TOKEN", "github_token"):
+        value = (src.get(key) or "").strip()
+        if value:
+            return value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2322,10 +2356,24 @@ def http_error_reason(cp: subprocess.CompletedProcess[str], fallback: str) -> st
     return message
 
 
-def token_from_repo(repo_dir: Path) -> str | None:
-    """Try to resolve a GH token from the repo .env and environment."""
+def token_from_repo(repo_dir: Path, owner: str | None = None) -> str | None:
+    """Resolve a GH token (RS#365 order).
+
+    1. ``GH_TOKEN`` set by the caller (not one seeded from a .env file).
+    2. The owner's own token: ``GH_TOKEN_<OWNER>`` / ``GITHUB_TOKEN_<OWNER>``.
+    3. Anything else in the environment or the repo/cwd ``.env`` files.
+    """
+    real_env = {
+        k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS
+    }
+    first = resolve_token(
+        {k: real_env[k] for k in ("GH_TOKEN", *owner_token_keys(owner)) if k in real_env},
+        owner=owner,
+    )
+    if first:
+        return first
     env = dict(os.environ)
     for env_file in (repo_dir / ".env", Path.cwd() / ".env"):
         for k, v in _load_env_file(env_file).items():
             env.setdefault(k, v)
-    return resolve_token(env)
+    return resolve_token(env, owner=owner)
