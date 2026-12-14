@@ -509,6 +509,19 @@ Deciding to execute means, in this order: **create a ticket -> work the ticket -
 
 ---
 
+## Ready to merge
+
+A PR is ready for the owner to merge only when ALL four are true on the PR's current head commit:
+
+1. **Linked ticket.** The title ends with `(#NNN)` and the body says `Closes #NNN` (see "Execution SOP" above).
+2. **CI is green.** `poetry run repo-scaffold pr wait --repo OWNER/REPO --pr-number N` exits 0 on the head SHA. No skipped-but-required checks, no "fake green".
+3. **Review threads are done.** Every thread has gone through the Review thread SOP below, and `pr check-sop` passes.
+4. **An independent reviewer passed it.** A second agent or a human who did not write the change posts a PR comment of the form `Review: PASS at <head-sha>`. Each repo names its reviewer in its own AGENTS.md. Self-review does not count.
+
+Any new commit after the PASS voids it. Get a fresh review of the new head SHA before calling the PR ready. Until all four hold, the PR stays in your queue: fix CI, answer review comments, and ask for re-review. Agents still never call `pr merge` (see Standing rules).
+
+---
+
 ## Review thread SOP
 
 For every review thread on a PR you are working on, complete ALL four steps in order:
@@ -573,7 +586,7 @@ Coverage must stay at or above 70%.
 
 - **Docs ship with code.** Any PR that adds, changes, or deprecates a feature must update AGENTS.md, CLAUDE.md, and any relevant docs/ files in the same commit. A feature is not done until the docs reflect it. Deprecating a workflow means removing or replacing its documentation immediately -- stale docs cause real agent failures.
 - Never use `gh` CLI -- use repo-scaffold commands or `github_api.py` directly.
-- Never merge or close PRs -- only CODEOWNERS may do that.
+- Never merge or close PRs -- only CODEOWNERS may do that. Before handing a PR to them, it must meet every condition in "Ready to merge".
 - Never push to a branch whose PR is already merged -- cut a fresh branch from main.
 - Always use issue and PR templates -- no freeform bodies.
 - Before creating a ticket, search open AND closed issues for overlap. Update the existing ticket instead of creating a duplicate.

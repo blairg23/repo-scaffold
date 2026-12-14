@@ -95,6 +95,7 @@ Rules:
 - Work autonomously inside containers. The PR is the gate -- never ask permission for
   edits, test runs, or git operations inside a container.
 - Never merge or close PRs. Only the repo owner does that.
+- A PR is not ready until it meets every condition in "Ready to merge" in AGENTS.md: linked ticket, green CI, done review threads, and an independent reviewer's PASS on the head SHA.
 - Never use `gh` CLI. Use `poetry run repo-scaffold` for all GitHub operations.
 - Always use issue/PR templates (ticket.md, epic.md, pull_request_template.md).
 - Verbose commit messages: subject + blank line + body.
