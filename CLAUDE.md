@@ -318,6 +318,7 @@ Do not use `workspace` commands -- they are obsolete.
 
 - **No approval requests.** Do the work, push a PR. The PR is the gate.
 - **Only the repo owner merges PRs.** Never call `pr merge`.
+- **Ready to merge = linked ticket + green CI + done review threads + an independent reviewer's `Review: PASS at <head-sha>`.** A new commit voids the PASS. See "Ready to merge" in AGENTS.md.
 - **Fix CI and review comments immediately.** Push the fix, don't ask.
 - **Never run `docker` or `workspace` commands from inside a container.**
   You are already in the right place. Just work.

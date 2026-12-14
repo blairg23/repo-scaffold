@@ -65,13 +65,15 @@ Locked docs:
 ## Daily rhythm
 - Pick one ticket.
 - Implementer opens PR.
+- An independent reviewer (not the author) reviews and posts `Review: PASS at <head-sha>`.
 - Product Owner reviews by running the test plan.
-- Merge via squash once checks pass.
+- Merge via squash once the PR meets "Ready to merge" in AGENTS.md.
 
 ## Definition of done
 A ticket is done when:
 - Acceptance criteria pass
 - Tests are added/updated
-- CI is green
+- CI is green on the head commit
+- An independent reviewer passed the head commit (a new commit needs a new PASS)
 - Docs are updated if behavior changed
 - Product Owner confirms the UX is not clunky

@@ -30,6 +30,13 @@ This PR aims to [describe the goal or intended outcome].
 2. [Step two]
 3. [Expected result]
 
+## ✅ Ready to Merge
+<!-- All four must be true on the current head commit. A new commit voids the review PASS. -->
+- [ ] Linked ticket: title ends with `(#NNN)` and the body says `Closes #NNN`
+- [ ] CI is green on the head commit
+- [ ] All review threads are resolved
+- [ ] Independent reviewer PASS: <reviewer> at <head-sha>
+
 ## 🧰 Developer Notes
 <!-- Optional: Add any additional notes, caveats, or follow-ups here. -->
 - [ ] Verify environment variables are configured properly
