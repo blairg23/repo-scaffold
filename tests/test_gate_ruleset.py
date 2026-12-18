@@ -25,6 +25,11 @@ SOP_PINNED = [
     {"context": "check-sop", "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID},
     {"context": "validate-pr", "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID},
 ]
+PYTHON_PINNED = [
+    {"context": ctx, "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID}
+    for ctx in ("python (lint)", "python (type)", "python (coverage)")
+]
+GO_PINNED = {"context": "go", "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID}
 
 
 def _cp(
@@ -105,11 +110,12 @@ def test_default_payload_with_rook_gate_sets_reviews_and_pinned_check() -> None:
         "required_status_checks"
     ]
     assert PINNED in checks
-    # The SOP checks are pinned to GitHub Actions (#397); language CI stays
-    # unpinned.
+    # The SOP checks (#397) and language CI (#400) are pinned to GitHub
+    # Actions.
     assert checks[:2] == SOP_PINNED
     assert {"context": "check-sop"} not in checks
-    assert {"context": "python (lint)"} in checks
+    assert {"context": "python (lint)"} not in checks
+    assert checks[2:5] == PYTHON_PINNED
     assert checks[-1] == PINNED
 
 
@@ -496,7 +502,8 @@ def test_apply_settings_dry_run_with_gate_shows_pinned_payload() -> None:
         "gate profile 'rook' (1 approvals, dismiss stale reviews True, "
         "last push approval True, unattributed-change approval True, "
         "check-sop pinned to app 15368, validate-pr pinned to app 15368, "
-        "rook-approved pinned to app 5973496)" in text
+        "rook-approved pinned to app 5973496, "
+        "language CI checks pinned to app 15368)" in text
     )
     assert '"integration_id": 5973496' in text
     assert "0 approvals" not in text
@@ -1599,7 +1606,7 @@ def test_default_payload_with_gate_pins_sop_checks_once() -> None:
     )["required_status_checks"]["parameters"][
         "required_status_checks"
     ]  # type: ignore[index]
-    assert checks == [*SOP_PINNED, {"context": "go"}, PINNED]
+    assert checks == [*SOP_PINNED, GO_PINNED, PINNED]
 
 
 @pytest.mark.parametrize("context", ["check-sop", "validate-pr"])
@@ -1754,6 +1761,7 @@ def test_check_gate_default_branch_clean_exits_0(
         "  required check 'check-sop': integration_id 15368",
         "  required check 'validate-pr': integration_id 15368",
         "  required check 'rook-approved': integration_id 5973496",
+        "  required check 'go': integration_id 15368",
         "  required approvals: 1",
         "  require_last_push_approval: True",
         "  require_extra_approval_for_unattributed_changes: True",
@@ -1836,8 +1844,8 @@ def test_check_gate_default_branch_language_contexts(
     assert _check_default(fake, [], languages=["python"]).exit_code == 0
     summary = _check_default(fake, [], languages=["go"])
     assert summary.exit_code == 1
-    assert "required_status_checks missing 'go'" in summary.drifts
-    assert "required_status_checks unexpected 'python (lint)'" in summary.drifts
+    assert "required_status_checks missing 'go'@15368" in summary.drifts
+    assert "required_status_checks unexpected 'python (lint)'@15368" in summary.drifts
 
 
 def test_check_gate_resolves_languages_only_for_default_branch(
@@ -2258,3 +2266,197 @@ def test_apply_settings_dry_run_with_opt_out_omits_code_quality() -> None:
     text = "\n".join(lines)
     assert "[dry-run] SKIP  code_quality: disabled by --no-code-quality" in text
     assert '"code_quality"' not in text
+
+
+# --- language CI checks pinned to GitHub Actions under --gate (#400) -------
+
+_NO_GATE_GOLDEN = Path(__file__).parent / "fixtures" / "no_gate_ruleset_payloads.json"
+_GOLDEN_LANGS: dict[str, list[str] | None] = {
+    "none": None,
+    "python": ["python"],
+    "go": ["go"],
+    "gin": ["gin"],
+    "react": ["react"],
+    "python,go,react": ["python", "go", "react"],
+}
+
+
+def _status_checks(payload: str | dict[str, object]) -> list[dict[str, object]]:
+    return _rules(payload)["required_status_checks"]["parameters"][  # type: ignore[index,return-value]
+        "required_status_checks"
+    ]
+
+
+def test_rook_profile_pins_language_checks_to_github_actions() -> None:
+    assert ROOK.language_checks_integration_id == GITHUB_ACTIONS_APP_INTEGRATION_ID
+    profile = resolve_gate_profile("rook", approvals=0)
+    assert profile is not None
+    assert profile.language_checks_integration_id == 15368
+
+
+def test_no_gate_payload_is_byte_identical_to_before_400() -> None:
+    # Golden strings were generated from main at efaf3b8, before #400.
+    golden = json.loads(_NO_GATE_GOLDEN.read_text(encoding="utf-8"))
+    assert len(golden) == 2 * len(_GOLDEN_LANGS)
+    for key, langs in _GOLDEN_LANGS.items():
+        for code_quality in (True, False):
+            payload = create_ops._default_branch_ruleset_payload(
+                languages=langs, include_code_quality=code_quality
+            )
+            assert payload == golden[f"{key}|code_quality={code_quality}"], key
+            assert "integration_id" not in payload
+
+
+@pytest.mark.parametrize(
+    "langs",
+    [["python"], ["go"], ["gin"], ["react"], ["python", "go", "react"]],
+)
+def test_rook_gate_pins_every_language_check_to_15368(langs: list[str]) -> None:
+    gate = resolve_gate_profile("rook", approvals=0)
+    checks = _status_checks(
+        create_ops._default_branch_ruleset_payload(languages=langs, gate=gate)
+    )
+    language_contexts = [
+        c["context"] for c in checks if c["context"] in create_ops._LANGUAGE_CI_CONTEXTS
+    ]
+    assert language_contexts
+    for check in checks:
+        if check["context"] == "rook-approved":
+            assert check["integration_id"] == ROOK_APP_INTEGRATION_ID
+        else:
+            assert check["integration_id"] == 15368, check
+    assert [c["context"] for c in checks] == [
+        "check-sop",
+        "validate-pr",
+        *language_contexts,
+        "rook-approved",
+    ]
+
+
+def test_rook_python_payload_pins_all_six_checks() -> None:
+    checks = _status_checks(
+        create_ops._default_branch_ruleset_payload(languages=["python"], gate=ROOK)
+    )
+    assert checks == [*SOP_PINNED, *PYTHON_PINNED, PINNED]
+
+
+def test_app_checks_pin_wins_over_language_pin() -> None:
+    gate = GateProfile(
+        name="t",
+        app_checks=(("go", 7),),
+        language_checks_integration_id=15368,
+    )
+    entries = create_ops._required_status_check_entries(
+        ["check-sop", "go", "python (lint)"], gate
+    )
+    assert entries == [
+        {"context": "check-sop"},
+        {"context": "go", "integration_id": 7},
+        {"context": "python (lint)", "integration_id": 15368},
+    ]
+
+
+def test_profile_without_language_pin_leaves_language_checks_unpinned() -> None:
+    gate = GateProfile(name="t")
+    entries = create_ops._required_status_check_entries(["python (lint)"], gate)
+    assert entries == [{"context": "python (lint)"}]
+
+
+def test_merge_gate_payload_pins_language_checks() -> None:
+    # The rook merge gate requires no language checks, so it is unchanged.
+    assert _status_checks(
+        create_ops._gate_ruleset_payload(branch=PILOT, gate=ROOK)
+    ) == [*SOP_PINNED, PINNED]
+    # A language check required on the merge gate is pinned like the default.
+    gate = GateProfile(
+        name="t",
+        app_checks=ROOK.app_checks,
+        extra_contexts=("go",),
+        language_checks_integration_id=15368,
+    )
+    assert _status_checks(
+        create_ops._gate_ruleset_payload(branch=PILOT, gate=gate)
+    ) == [
+        GO_PINNED,
+        *SOP_PINNED,
+        PINNED,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("live_pin", "expected"),
+    [
+        (None, "required_status_checks unexpected 'python (lint)'"),
+        (99, "required_status_checks unexpected 'python (lint)'@99"),
+    ],
+)
+def test_check_gate_default_branch_flags_unpinned_language_check(
+    monkeypatch: pytest.MonkeyPatch, live_pin: int | None, expected: str
+) -> None:
+    live = _live_default(languages=["python"])
+    entry: dict[str, object] = {"context": "python (lint)"}
+    if live_pin is not None:
+        entry["integration_id"] = live_pin
+    _set_checks(
+        live,
+        [
+            e if e.get("context") != "python (lint)" else entry
+            for e in _status_checks(live)
+        ],
+    )
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines, languages=["python"])
+    assert summary.exit_code == 1
+    assert summary.drifts == (
+        "required_status_checks missing 'python (lint)'@15368",
+        expected,
+    )
+    assert f"  required check 'python (lint)': integration_id {live_pin!r}" in lines
+    assert "  required check 'python (type)': integration_id 15368" in lines
+    _only_gets(fake)
+
+
+def test_check_gate_merge_gate_flags_unpinned_language_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = GateProfile(
+        name="t",
+        app_checks=ROOK.app_checks,
+        extra_contexts=("go",),
+        language_checks_integration_id=15368,
+    )
+    live = _live_copy(create_ops._gate_ruleset_payload(branch=PILOT, gate=gate))
+    live["id"] = 7
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    assert _check(fake, lines, gate=gate).exit_code == 0
+    assert "  required check 'go': integration_id 15368" in lines
+    _set_checks(live, [{"context": "go"}, *SOP_PINNED, PINNED])
+    summary = _check(fake, [], gate=gate)
+    assert summary.exit_code == 1
+    assert summary.drifts == (
+        "required_status_checks missing 'go'@15368",
+        "required_status_checks unexpected 'go'",
+    )
+    _only_gets(fake)
+
+
+def test_compare_baseline_with_gate_flags_unpinned_language_check() -> None:
+    ruleset = json.loads(
+        create_ops._default_branch_ruleset_payload(languages=["python"], gate=ROOK)
+    )
+    entries = _status_checks(ruleset)
+    entries[2] = {"context": "python (lint)"}
+    entries[3] = {"context": "python (type)", "integration_id": 99}
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["python"], gate=ROOK
+    )
+    assert drifts == [
+        "required_status_checks 'python (lint)' expected integration_id 15368 "
+        "got None",
+        "required_status_checks 'python (type)' expected integration_id 15368 "
+        "got 99",
+    ]

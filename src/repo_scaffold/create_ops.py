@@ -106,6 +106,9 @@ class GateProfile:
     app_checks: tuple[tuple[str, int], ...] = ()
     # Extra unpinned contexts required on top of the baseline/language map.
     extra_contexts: tuple[str, ...] = ()
+    # App every language CI required check (python (lint), go, ...) is pinned
+    # to under this gate, or None to leave them unpinned (#400).
+    language_checks_integration_id: int | None = None
 
 
 GATE_PROFILES: dict[str, GateProfile] = {
@@ -113,6 +116,9 @@ GATE_PROFILES: dict[str, GateProfile] = {
         name="rook",
         app_checks=ACTIONS_PINNED_CHECKS
         + ((ROOK_APPROVED_CONTEXT, ROOK_APP_INTEGRATION_ID),),
+        # Language CI runs in GitHub Actions too; pinned so a commit status
+        # posted with a personal token cannot satisfy it (#400).
+        language_checks_integration_id=GITHUB_ACTIONS_APP_INTEGRATION_ID,
     ),
 }
 
@@ -159,6 +165,7 @@ def resolve_gate_profile(
             ),
             app_checks=profile.app_checks,
             extra_contexts=profile.extra_contexts,
+            language_checks_integration_id=profile.language_checks_integration_id,
         )
     return profile
 
@@ -230,6 +237,28 @@ _LANGUAGE_CI_CONTEXT: dict[str, list[str]] = {
     "gin": ["go"],
 }
 
+# Every context the language map can require, for pinning under a gate (#400).
+_LANGUAGE_CI_CONTEXTS: frozenset[str] = frozenset(
+    ctx for contexts in _LANGUAGE_CI_CONTEXT.values() for ctx in contexts
+)
+
+
+def _gate_pin_for(context: str, gate: GateProfile | None) -> int | None:
+    """The integration_id ``gate`` pins ``context`` to, or None if unpinned.
+
+    An explicit ``app_checks`` pin wins; otherwise a language CI context gets
+    the profile's ``language_checks_integration_id`` (#400). No gate, no pin,
+    so the payload without --gate is unchanged.
+    """
+    if gate is None:
+        return None
+    pinned = dict(gate.app_checks)
+    if context in pinned:
+        return pinned[context]
+    if context in _LANGUAGE_CI_CONTEXTS:
+        return gate.language_checks_integration_id
+    return None
+
 
 def _pull_request_rule_parameters(gate: GateProfile | None) -> dict[str, object]:
     params: dict[str, object] = {
@@ -259,7 +288,6 @@ def _required_status_check_entries(
 ) -> list[dict[str, object]]:
     """Build required_status_checks entries; gate app checks carry integration_id."""
     entries: list[dict[str, object]] = []
-    pinned = dict(gate.app_checks) if gate else {}
     seen: set[str] = set()
     all_contexts = list(contexts)
     if gate:
@@ -269,8 +297,9 @@ def _required_status_check_entries(
             continue
         seen.add(ctx)
         entry: dict[str, object] = {"context": ctx}
-        if ctx in pinned:
-            entry["integration_id"] = pinned[ctx]
+        pin = _gate_pin_for(ctx, gate)
+        if pin is not None:
+            entry["integration_id"] = pin
         entries.append(entry)
     return entries
 
@@ -1177,10 +1206,38 @@ class GateCheckSummary:
         return 0
 
 
+def _pinned_contexts(desired: dict[str, object] | None, gate: GateProfile) -> list[str]:
+    """Contexts the gate pins: app_checks first, then pinned language checks."""
+    contexts = [context for context, _ in gate.app_checks]
+    rules = desired.get("rules") if isinstance(desired, dict) else None
+    for rule in rules if isinstance(rules, list) else []:
+        if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+            continue
+        params = rule.get("parameters")
+        entries = (
+            params.get("required_status_checks") if isinstance(params, dict) else None
+        )
+        for item in entries if isinstance(entries, list) else []:
+            context = item.get("context") if isinstance(item, dict) else None
+            if (
+                isinstance(context, str)
+                and "integration_id" in item
+                and context not in contexts
+            ):
+                contexts.append(context)
+    return contexts
+
+
 def _gate_check_fields(
-    ruleset: dict[str, object], gate: GateProfile
+    ruleset: dict[str, object],
+    gate: GateProfile,
+    desired: dict[str, object] | None = None,
 ) -> list[tuple[str, str]]:
-    """The fields a human checks on a gate ruleset, as (label, value) lines."""
+    """The fields a human checks on a gate ruleset, as (label, value) lines.
+
+    Each pinned required check gets a line: the profile's app_checks, plus the
+    pinned language CI checks in ``desired`` (#400).
+    """
     fields: list[tuple[str, str]] = [
         ("enforcement", repr(ruleset.get("enforcement"))),
         ("target", repr(ruleset.get("target"))),
@@ -1214,7 +1271,7 @@ def _gate_check_fields(
         if isinstance(status_params, dict)
         else None
     )
-    for context, _ in gate.app_checks:
+    for context in _pinned_contexts(desired, gate):
         pins = [
             item.get("integration_id")
             for item in (entries if isinstance(entries, list) else [])
@@ -1386,7 +1443,7 @@ def _check_gate_ruleset(
         out(_code_quality_skip_line(code_quality_opt_out))
 
     out(f"ruleset id: {ruleset_id}")
-    for field_label, value in _gate_check_fields(actual, gate):
+    for field_label, value in _gate_check_fields(actual, gate, desired):
         out(f"  {field_label}: {value}")
     drifts: list[str] = []
     unknowns: list[str] = []
@@ -2506,7 +2563,12 @@ def _compare_ruleset_against_baseline(
                 if isinstance(status_parameters, dict)
                 else []
             )
-            for ctx, integration_id in gate.app_checks:
+            expected_pins: list[tuple[str, int]] = list(gate.app_checks)
+            for ctx in expected_contexts:
+                language_pin = _gate_pin_for(ctx, gate)
+                if language_pin is not None and ctx not in dict(expected_pins):
+                    expected_pins.append((ctx, language_pin))
+            for ctx, integration_id in expected_pins:
                 pins = [
                     item.get("integration_id")
                     for item in actual_entries
@@ -2932,6 +2994,11 @@ def _apply_settings(
             )
         else:
             pins = ", ".join(f"{c} pinned to app {i}" for c, i in gate.app_checks)
+            if gate.language_checks_integration_id is not None:
+                pins += (
+                    f"{', ' if pins else ''}language CI checks pinned to app "
+                    f"{gate.language_checks_integration_id}"
+                )
             out(
                 f"[dry-run] sync managed default-branch ruleset with gate profile "
                 f"{gate.name!r} ({gate.required_approving_review_count} approvals, "
