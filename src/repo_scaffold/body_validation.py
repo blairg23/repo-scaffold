@@ -51,10 +51,33 @@ _PR_TEMPLATE_NAME = "pull_request_template.md"
 # plus a PULL_REQUEST_TEMPLATE/ directory for multiple templates.
 _PR_TEMPLATE_DIRS = (".github", "", "docs")
 
-_HEADING_RE = re.compile(r"^##(?!#)\s+(.+?)\s*#*\s*$")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+\S", re.MULTILINE)
+_HEADING_RE = re.compile(r"^##(?!#)[ \t]+(.*)$")
+_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+
+
+def _strip_comments(text: str) -> str:
+    """Remove ``<!-- ... -->`` comments in linear time.
+
+    An unclosed comment runs to the end of the text (as in HTML). A regex
+    with ``.*?`` is quadratic on unclosed comments (Rook, #385).
+    """
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        pos = end + 3
+    return "".join(out)
+
+
+# [ \t] not \s: \s crosses newlines and made blank-line runs quadratic (#385).
+_CHECKBOX_RE = re.compile(r"^[ \t]*[-*+][ \t]+\[[ xX]\][ \t]+\S", re.MULTILINE)
 _REQUIRED_LIST_RE = re.compile(r"required\s*=\s*\[([^\]]*)\]")
 _QUOTED_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
 
@@ -136,13 +159,17 @@ def _heading_lines(text: str) -> list[tuple[int, str]]:
             continue
         m = _HEADING_RE.match(line)
         if m:
-            out.append((idx, m.group(1).strip()))
+            # Trim closing #s and spaces in Python, not in the regex
+            # (the old lazy-group pattern was cubic, Rook #385).
+            head = m.group(1).rstrip(" \t").rstrip("#").rstrip(" \t")
+            if head:
+                out.append((idx, head))
     return out
 
 
 def template_headings(template_text: str) -> list[str]:
     """Required ``## `` headings of a template, in order (raw text)."""
-    text = _COMMENT_RE.sub("", _strip_front_matter(template_text))
+    text = _strip_comments(_strip_front_matter(template_text))
     return [h for _, h in _heading_lines(text)]
 
 
@@ -188,8 +215,8 @@ def check_body(body: str, template: Template) -> BodyCheck:
             last_pos, last_name = pos, raw
 
         if "acceptance criteria" in key:
-            section = _COMMENT_RE.sub(
-                "", _section_text(body_lines, pos, [i for i, _ in body_heads])
+            section = _strip_comments(
+                _section_text(body_lines, pos, [i for i, _ in body_heads])
             )
             if not _CHECKBOX_RE.search(section):
                 result.problems.append(

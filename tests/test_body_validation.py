@@ -525,3 +525,59 @@ def test_pr_template_prints_file(
     _use(monkeypatch, FakeRepo(RS_FILES))
     assert main(["pr", "template", "--repo", "acme/repo"]) == 0
     assert capsys.readouterr().out == PR_TEMPLATE
+
+
+# --- Rook #385 review: no super-linear regex on attacker-shaped bodies ---
+
+_WORST_BODIES = {
+    "heading_spaces": "## a" + " " * 64_000 + "x",
+    "heading_hashes": "## a " + "# " * 32_000 + "x",
+    "unclosed_comment": "## Summary\n<!--" + "a" * 64_000,
+    "many_comment_starts": "<!--" * 16_000,
+    "blank_acceptance": "## Acceptance Criteria\n" + " \n" * 32_000,
+    "many_headings": "## h\n" * 13_000,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_WORST_BODIES))
+def test_gate_body_64kb_worst_case_under_one_second(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    templates, required = bv._bundled("issue")
+    tset = bv.TemplateSet(
+        kind="issue",
+        repo="o/r",
+        source="bundled",
+        templates=templates,
+        server_required=required,
+    )
+    monkeypatch.setattr(bv, "load_templates", lambda *_a, **_k: tset)
+    body = _WORST_BODIES[name]
+    assert len(body) >= 64_000
+    start = time.perf_counter()
+    sent, code = bv.gate_body(
+        repo="o/r",
+        token="t",
+        kind="issue",
+        body=body,
+        action="create issue",
+        template=templates[0].path.rsplit("/", 1)[-1],
+        err=lambda _m: None,
+    )
+    assert time.perf_counter() - start < 1.0
+    assert sent is None and code == bv.REFUSAL_EXIT_CODE
+
+
+def test_heading_trailing_hashes_and_spaces_trimmed() -> None:
+    assert bv.template_headings("## Summary ##  \n## Steps\t#\n## \n") == [
+        "Summary",
+        "Steps",
+    ]
+
+
+def test_unclosed_comment_hides_rest_like_github() -> None:
+    text = "## A\n<!-- open\n## B\n"
+    assert bv.template_headings(text) == ["A"]
+    assert bv.template_headings("## A\n<!-- x --> \n## B\n") == ["A", "B"]
