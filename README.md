@@ -476,7 +476,8 @@ Per-file output labels:
 - optionally adds issues to GitHub Projects (`--project-number` or `--project-title`)
 - with `--project-title`, creates the project if it does not exist
 - attempts to link the project to the repository
-- project operations require token/session access to GitHub Projects (`project` scope for classic PATs)
+- project operations require token access to GitHub Projects (`project` scope for classic PATs; Organization "Projects: Read and write" for fine-grained PATs, which cannot manage user-owned projects)
+- with any project option, a read-only permission preflight runs first (also under `--auth-check`) and fails with the missing permission before anything is created; for a fine-grained PAT without `--project-number`, write access cannot be verified read-only and is reported as unverified (details: AGENTS.md, "Projects v2 permission preflight")
 
 ## Bulk GitHub Backlog Upload
 

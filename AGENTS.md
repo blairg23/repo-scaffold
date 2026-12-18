@@ -321,6 +321,33 @@ poetry run repo-scaffold import backlog --repo OWNER/REPO
 poetry run repo-scaffold apply backlog --repo OWNER/REPO --path . --with-project
 ```
 
+#### Projects v2 permission preflight
+
+`apply backlog` with `--with-project`, `--project-number` or `--project-title` (and
+`apply backlog --auth-check` with any of those) runs a read-only permission check
+before anything is created. It prints `GitHub Projects permission OK: ...` on success.
+On failure it exits 1 and names the token's account, the token type, the owner, the
+missing permission and the fix, then `Nothing was created.`
+
+- **Owner slug:** the project owner (`--project-owner`, else the `--repo` owner) must be
+  a valid GitHub login: 1-39 letters, digits or single hyphens, no leading or trailing
+  hyphen. Anything else fails before any request is made.
+- **Classic PAT:** needs the `project` scope (`read:project` is read-only). Fix: add the
+  scope at <https://github.com/settings/tokens>, or put a token that has it into
+  `GH_TOKEN`/`GITHUB_TOKEN` (environment or `.env`). There is no `gh` fallback.
+- **Fine-grained PAT:** needs Organization permissions -> "Projects: Read and write" on
+  the owning org, and the token's resource owner must be that org. Fine-grained PATs
+  have no user-level Projects permission, so they cannot manage user-owned projects;
+  use a classic PAT for those.
+- **Existing project (`--project-number`):** the token's account must have Write or
+  Admin on that project (GraphQL `viewerCanUpdate` must be true). This is a real write
+  check.
+- **Limitation:** for a fine-grained PAT with no project number (for example creating
+  an organization project by `--project-title`), only read access can be checked
+  (`GET /orgs/{org}/projectsV2`). GitHub has no read-only test for "Projects: write",
+  so the OK message says write is unverified until the first change; a read-only
+  token then fails at the first project write.
+
 ### Scaffold Generation
 
 ```bash
