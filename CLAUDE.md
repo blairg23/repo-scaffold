@@ -170,7 +170,7 @@ poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages go] [--approvals N]
 # A missing code_quality rule is drift (check gate on the default branch, check rules) unless
 # the repo opts out: `code_quality: false` in its own .repo-scaffold.yml (read only from a
-# verified clone) or one-off --no-code-quality (check gate/rules, apply rules). Then it prints
+# clone whose remote is exactly OWNER/REPO) or one-off --no-code-quality (check gate/rules, apply rules). Then it prints
 # `SKIP  code_quality: disabled by .repo-scaffold.yml` (or `by --no-code-quality`); apply rules
 # sends the ruleset without code_quality directly. A wrong code_quality rule is always drift (#403).
 # --gate = --profile.

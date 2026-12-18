@@ -229,6 +229,47 @@ def local_dir_matches_repo(repo_dir: Path, repo: str) -> bool:
     return repo.lower() in text.lower()
 
 
+_REMOTE_URL_RE = re.compile(r"^\s*url\s*=\s*(\S+)\s*$", re.MULTILINE)
+
+
+def _remote_repo_id(url: str) -> str | None:
+    """``owner/repo`` (lowercase) from a GitHub-style remote URL, else None.
+
+    Handles https://host/owner/repo(.git), ssh://git@host/owner/repo and
+    git@host:owner/repo. Credentials in the URL are ignored.
+    """
+    url = url.strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[: -len(".git")]
+    if "://" in url:
+        path = url.split("://", 1)[1].partition("/")[2]
+    elif ":" in url and "@" in url.split(":", 1)[0]:
+        path = url.split(":", 1)[1]
+    else:
+        return None
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2:
+        return None
+    return f"{parts[0]}/{parts[1]}".lower()
+
+
+def local_dir_is_clone_of(repo_dir: Path, repo: str) -> bool:
+    """Strict check: some remote URL in repo_dir's git config is exactly
+    `repo` (owner/repo, case-insensitive). Unlike local_dir_matches_repo, a
+    clone of acme/widgets-tools is not a clone of acme/widgets."""
+    git_config = _git_config_path(repo_dir)
+    if git_config is None or not git_config.is_file():
+        return False
+    try:
+        text = git_config.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    want = repo.strip().lower()
+    return any(
+        _remote_repo_id(m.group(1)) == want for m in _REMOTE_URL_RE.finditer(text)
+    )
+
+
 def _git_config_path(repo_dir: Path) -> Path | None:
     """Path of the git config for repo_dir: .git/config in a normal clone, or
     the shared config a linked worktree's ``.git`` file points at."""
@@ -267,13 +308,13 @@ def code_quality_opt_out(
 
     ``--no-code-quality`` (``flag``) wins. Otherwise the opt-out is the
     top-level ``code_quality: false`` in ``.repo-scaffold.yml`` at the root of
-    repo_dir, read only when repo_dir is verifiably a clone of `repo` (same
-    rule as language detection), so a stray config in an unrelated working
-    directory can never switch the check off for another repo.
+    repo_dir, read only when a remote of repo_dir is exactly `repo`
+    (``local_dir_is_clone_of``), so a config in an unrelated or similarly
+    named clone can never switch the check off for another repo.
     """
     if flag:
         return CODE_QUALITY_FLAG
-    if not local_dir_matches_repo(repo_dir, repo):
+    if not local_dir_is_clone_of(repo_dir, repo):
         return None
     config_file = repo_dir / CONFIG_FILENAME
     if not config_file.is_file():

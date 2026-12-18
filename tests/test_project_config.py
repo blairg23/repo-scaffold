@@ -20,7 +20,12 @@ from repo_scaffold.project_config import (
     resolve_languages_for_repo,
     save_config,
 )
-from repo_scaffold.project_config import _parse_yaml_config, code_quality_opt_out
+from repo_scaffold.project_config import (
+    _parse_yaml_config,
+    _remote_repo_id,
+    code_quality_opt_out,
+    local_dir_is_clone_of,
+)
 
 
 def test_default_config_has_seven_statuses() -> None:
@@ -328,3 +333,30 @@ def test_local_dir_matches_repo_linked_worktree(tmp_path: Path) -> None:
     assert local_dir_matches_repo(wt, "acme/widgets") is True
     (wt / ".git").write_text("not a gitdir line\n")
     assert local_dir_matches_repo(wt, "acme/widgets") is False
+
+
+def test_code_quality_opt_out_needs_exact_repo(tmp_path: Path) -> None:
+    # Codex P1 on #404: a clone of acme/widgets-tools is not acme/widgets.
+    _write_git_config(tmp_path, "https://github.com/acme/widgets-tools.git")
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: false\n")
+    assert local_dir_matches_repo(tmp_path, "acme/widgets") is True  # substring
+    assert local_dir_is_clone_of(tmp_path, "acme/widgets") is False
+    assert code_quality_opt_out(tmp_path, "acme/widgets") is None
+    assert code_quality_opt_out(tmp_path, "acme/widgets-tools") == CONFIG_FILENAME
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/Acme/Widgets.git", "acme/widgets"),
+        ("https://x-access-token:t@github.com/acme/widgets", "acme/widgets"),
+        ("https://github.com/acme/widgets/", "acme/widgets"),
+        ("ssh://git@github.com/acme/widgets.git", "acme/widgets"),
+        ("git@github.com:acme/widgets.git", "acme/widgets"),
+        ("https://github.com/acme/widgets/extra", None),
+        ("https://github.com/acme", None),
+        ("/srv/git/acme/widgets", None),
+    ],
+)
+def test_remote_repo_id(url: str, expected: str | None) -> None:
+    assert _remote_repo_id(url) == expected
