@@ -12,6 +12,7 @@ from repo_scaffold import create_ops
 from repo_scaffold.cli import main
 from repo_scaffold.create_ops import (
     GATE_PROFILES,
+    GITHUB_ACTIONS_APP_INTEGRATION_ID,
     ROOK_APP_INTEGRATION_ID,
     GateProfile,
     GateRulesetResult,
@@ -20,6 +21,10 @@ from repo_scaffold.create_ops import (
 
 ROOK = GATE_PROFILES["rook"]
 PINNED = {"context": "rook-approved", "integration_id": ROOK_APP_INTEGRATION_ID}
+SOP_PINNED = [
+    {"context": "check-sop", "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID},
+    {"context": "validate-pr", "integration_id": GITHUB_ACTIONS_APP_INTEGRATION_ID},
+]
 
 
 def _cp(
@@ -41,7 +46,11 @@ def _rules(payload: str | dict[str, object]) -> dict[str, dict[str, object]]:
 
 def test_rook_profile_pins_rook_approved_to_app_5973496() -> None:
     assert ROOK_APP_INTEGRATION_ID == 5973496
-    assert ROOK.app_checks == (("rook-approved", 5973496),)
+    assert ROOK.app_checks == (
+        ("check-sop", 15368),
+        ("validate-pr", 15368),
+        ("rook-approved", 5973496),
+    )
     assert ROOK.required_approving_review_count == 1
     assert ROOK.dismiss_stale_reviews_on_push is True
     assert ROOK.require_last_push_approval is True
@@ -96,8 +105,10 @@ def test_default_payload_with_rook_gate_sets_reviews_and_pinned_check() -> None:
         "required_status_checks"
     ]
     assert PINNED in checks
-    # Baseline and language contexts stay unpinned.
-    assert {"context": "check-sop"} in checks
+    # The SOP checks are pinned to GitHub Actions (#397); language CI stays
+    # unpinned.
+    assert checks[:2] == SOP_PINNED
+    assert {"context": "check-sop"} not in checks
     assert {"context": "python (lint)"} in checks
     assert checks[-1] == PINNED
 
@@ -128,7 +139,7 @@ def test_gate_ruleset_payload_targets_only_the_given_branch() -> None:
     rules = _rules(payload)
     assert set(rules) == {"pull_request", "required_status_checks"}
     assert rules["required_status_checks"]["parameters"] == {
-        "required_status_checks": [PINNED],
+        "required_status_checks": [*SOP_PINNED, PINNED],
         "strict_required_status_checks_policy": False,
     }
     assert not create_ops._is_managed_ruleset_name(payload["name"])
@@ -484,6 +495,7 @@ def test_apply_settings_dry_run_with_gate_shows_pinned_payload() -> None:
     assert (
         "gate profile 'rook' (1 approvals, dismiss stale reviews True, "
         "last push approval True, unattributed-change approval True, "
+        "check-sop pinned to app 15368, validate-pr pinned to app 15368, "
         "rook-approved pinned to app 5973496)" in text
     )
     assert '"integration_id": 5973496' in text
@@ -1178,7 +1190,10 @@ def _check(
 
 def _only_gets(fake: FakeGitHub) -> None:
     assert fake.writes == []
-    assert all(e.startswith("/repos/acme/r/rulesets") for e in fake.reads)
+    assert all(
+        e == "/repos/acme/r" or e.startswith("/repos/acme/r/rulesets")
+        for e in fake.reads
+    )
 
 
 def test_check_gate_clean_prints_fields_and_exits_0(
@@ -1197,6 +1212,8 @@ def test_check_gate_clean_prints_fields_and_exits_0(
         f"  target refs include: ['refs/heads/{PILOT}']",
         "  target refs exclude: []",
         "  bypass_actors: []",
+        "  required check 'check-sop': integration_id 15368",
+        "  required check 'validate-pr': integration_id 15368",
         "  required check 'rook-approved': integration_id 5973496",
         "  required approvals: 1",
         "  require_last_push_approval: True",
@@ -1539,3 +1556,404 @@ def test_check_gate_approvals_zero_passes_on_applied_value_and_prints_flags(
     assert any(
         "require_extra_approval_for_unattributed_changes" in d for d in summary.drifts
     )
+
+
+# --- SOP checks pinned to GitHub Actions under a gate (#397) ---------------
+
+
+def test_github_actions_app_id_is_15368() -> None:
+    assert GITHUB_ACTIONS_APP_INTEGRATION_ID == 15368
+    assert create_ops.ACTIONS_PINNED_CHECKS == (
+        ("check-sop", 15368),
+        ("validate-pr", 15368),
+    )
+
+
+def test_without_gate_sop_checks_stay_unpinned() -> None:
+    entries = create_ops._required_status_check_entries(
+        ["check-sop", "validate-pr"], None
+    )
+    assert entries == [{"context": "check-sop"}, {"context": "validate-pr"}]
+    checks = _rules(create_ops._default_branch_ruleset_payload(languages=["go"]))[
+        "required_status_checks"
+    ]["parameters"][
+        "required_status_checks"
+    ]  # type: ignore[index]
+    assert checks == [
+        {"context": "check-sop"},
+        {"context": "validate-pr"},
+        {"context": "go"},
+    ]
+
+
+def test_approvals_override_keeps_sop_pins() -> None:
+    for approvals in (0, 2):
+        gate = resolve_gate_profile("rook", approvals=approvals)
+        assert gate is not None
+        assert gate.app_checks[:2] == create_ops.ACTIONS_PINNED_CHECKS
+
+
+def test_default_payload_with_gate_pins_sop_checks_once() -> None:
+    checks = _rules(
+        create_ops._default_branch_ruleset_payload(languages=["go"], gate=ROOK)
+    )["required_status_checks"]["parameters"][
+        "required_status_checks"
+    ]  # type: ignore[index]
+    assert checks == [*SOP_PINNED, {"context": "go"}, PINNED]
+
+
+@pytest.mark.parametrize("context", ["check-sop", "validate-pr"])
+def test_compare_baseline_with_gate_flags_unpinned_sop_check(context: str) -> None:
+    ruleset = _managed_ruleset(ROOK)
+    entries = _rules(ruleset)["required_status_checks"]["parameters"][
+        "required_status_checks"
+    ]  # type: ignore[index]
+    for entry in entries:  # type: ignore[union-attr]
+        if entry["context"] == context:
+            del entry["integration_id"]
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["go"], gate=ROOK
+    )
+    assert drifts == [
+        f"required_status_checks {context!r} expected integration_id 15368 got None"
+    ]
+
+
+def test_compare_baseline_with_gate_flags_sop_check_pinned_elsewhere() -> None:
+    ruleset = _managed_ruleset(ROOK)
+    entries = _rules(ruleset)["required_status_checks"]["parameters"][
+        "required_status_checks"
+    ]  # type: ignore[index]
+    entries[0]["integration_id"] = 999  # type: ignore[index]
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["go"], gate=ROOK
+    )
+    assert drifts == [
+        "required_status_checks 'check-sop' expected integration_id 15368 got 999"
+    ]
+
+
+def test_compare_baseline_with_gate_flags_old_unpinned_ruleset() -> None:
+    # A ruleset applied with --gate before #397: rook-approved pinned only.
+    ruleset = _managed_ruleset(ROOK)
+    entries = _rules(ruleset)["required_status_checks"]["parameters"][
+        "required_status_checks"
+    ]  # type: ignore[index]
+    for entry in entries:  # type: ignore[union-attr]
+        if entry["context"] in ("check-sop", "validate-pr"):
+            del entry["integration_id"]
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["go"], gate=ROOK
+    )
+    assert len(drifts) == 2
+    assert all("expected integration_id 15368 got None" in d for d in drifts)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        (
+            {"context": "check-sop"},
+            "required_status_checks missing 'check-sop'@15368",
+        ),
+        (
+            {"context": "validate-pr", "integration_id": 1},
+            "required_status_checks missing 'validate-pr'@15368",
+        ),
+    ],
+)
+def test_ruleset_drift_flags_sop_pin_on_gate_ruleset(
+    entry: dict[str, object], expected: str
+) -> None:
+    desired = create_ops._gate_ruleset_payload(branch=PILOT, gate=ROOK)
+    live = _live_copy(desired)
+    checks = [e for e in SOP_PINNED if e["context"] != entry["context"]] + [
+        entry,
+        PINNED,
+    ]
+    _set_checks(live, checks)
+    drifts = create_ops._ruleset_drift(desired, live)
+    assert expected in drifts
+    assert any(d.startswith("required_status_checks unexpected") for d in drifts)
+
+
+def test_check_gate_flags_unpinned_sop_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    live = _our_gate(rid=7)
+    _set_checks(live, [{"context": "check-sop"}, SOP_PINNED[1], PINNED])
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert summary.exit_code == 1
+    assert "  required check 'check-sop': integration_id None" in lines
+    assert (
+        "DRIFT merge-gate ruleset: required_status_checks missing 'check-sop'@15368"
+        in lines
+    )
+    _only_gets(fake)
+
+
+def test_gate_status_contexts_exclude_actions_pins() -> None:
+    assert create_ops.GATE_STATUS_CONTEXTS == frozenset({"rook-approved"})
+
+
+# --- check gate on the default branch (#397) --------------------------------
+
+DEFAULT_NAME = "default-branch (managed by repo-scaffold)"
+
+
+def _live_default(
+    rid: int = 11, gate: GateProfile = ROOK, languages: list[str] | None = None
+) -> dict[str, object]:
+    live = _live_copy(
+        json.loads(
+            create_ops._default_branch_ruleset_payload(
+                languages=languages if languages is not None else ["go"], gate=gate
+            )
+        )
+    )
+    live["id"] = rid
+    return live
+
+
+def _check_default(
+    fake: FakeGitHub,
+    lines: list[str],
+    *,
+    gate: GateProfile = ROOK,
+    languages: object = None,
+) -> create_ops.GateCheckSummary:
+    return create_ops._check_gate_ruleset(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        branch="main",
+        gate=gate,
+        out=lines.append,
+        languages=["go"] if languages is None else languages,  # type: ignore[arg-type]
+    )
+
+
+def test_check_gate_default_branch_clean_exits_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7, branch="main"), _live_default()])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert summary.exit_code == 0
+    assert (summary.ruleset_name, summary.ruleset_id) == (DEFAULT_NAME, 11)
+    assert lines == [
+        f"check default-branch ruleset {DEFAULT_NAME!r} on acme/r",
+        "ruleset id: 11",
+        "  enforcement: 'active'",
+        "  target: 'branch'",
+        "  target refs include: ['~DEFAULT_BRANCH']",
+        "  target refs exclude: []",
+        "  bypass_actors: []",
+        "  required check 'check-sop': integration_id 15368",
+        "  required check 'validate-pr': integration_id 15368",
+        "  required check 'rook-approved': integration_id 5973496",
+        "  required approvals: 1",
+        "  require_last_push_approval: True",
+        "  require_extra_approval_for_unattributed_changes: True",
+        "PASS  default-branch ruleset",
+    ]
+    assert fake.reads[0] == "/repos/acme/r"
+    _only_gets(fake)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        (
+            lambda r: _set_checks(
+                r,
+                [
+                    {"context": "check-sop"},
+                    SOP_PINNED[1],
+                    {"context": "go"},
+                    PINNED,
+                ],
+            ),
+            "required_status_checks missing 'check-sop'@15368",
+        ),
+        (
+            lambda r: _set_pr_param(r, "required_approving_review_count", 0),
+            "pull_request.required_approving_review_count expected 1 got 0",
+        ),
+        (
+            lambda r: r.update(bypass_actors=[BYPASS_ACTOR]),
+            "bypass_actors expected [] got",
+        ),
+        (
+            lambda r: r.update(
+                rules=[x for x in r["rules"] if x["type"] != "code_scanning"]
+            ),
+            "missing rule: code_scanning",
+        ),
+    ],
+)
+def test_check_gate_default_branch_flags_drift(
+    monkeypatch: pytest.MonkeyPatch, mutate: object, expected: str
+) -> None:
+    live = _live_default()
+    mutate(live)  # type: ignore[operator]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert summary.exit_code == 1
+    assert any(d.startswith(expected) for d in summary.drifts), summary.drifts
+    assert any(
+        line.startswith(f"DRIFT default-branch ruleset: {expected}") for line in lines
+    )
+    _only_gets(fake)
+
+
+def test_check_gate_default_branch_ungated_ruleset_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # apply rules without --gate: no pins, no reviews -> the gate is not on.
+    live = _live_default()
+    fresh = _live_copy(
+        json.loads(create_ops._default_branch_ruleset_payload(languages=["go"]))
+    )
+    live["rules"] = fresh["rules"]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    summary = _check_default(fake, [])
+    assert summary.exit_code == 1
+    assert "required_status_checks missing 'validate-pr'@15368" in summary.drifts
+    assert "required_status_checks missing 'rook-approved'@5973496" in summary.drifts
+
+
+def test_check_gate_default_branch_language_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_live_default(languages=["python"])])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    assert _check_default(fake, [], languages=["python"]).exit_code == 0
+    summary = _check_default(fake, [], languages=["go"])
+    assert summary.exit_code == 1
+    assert "required_status_checks missing 'go'" in summary.drifts
+    assert "required_status_checks unexpected 'python (lint)'" in summary.drifts
+
+
+def test_check_gate_resolves_languages_only_for_default_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    def _langs() -> list[str]:
+        calls.append(1)
+        return ["go"]
+
+    fake = FakeGitHub([_our_gate(rid=7), _live_default()])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    assert _check(fake, []).exit_code == 0
+    assert calls == []
+    assert _check_default(fake, [], languages=_langs).exit_code == 0
+    assert calls == [1]
+
+
+def test_check_gate_default_branch_missing_and_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7, branch="main")])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert (summary.found, summary.exit_code) == (False, 1)
+    assert (
+        lines[-1] == f"DRIFT default-branch ruleset: no ruleset named {DEFAULT_NAME!r}"
+    )
+
+    fake.rulesets = [_live_default(rid=11), _live_default(rid=12)]
+    summary = _check_default(fake, [])
+    assert summary.exit_code == 1
+    assert summary.drifts == (f"2 rulesets named {DEFAULT_NAME!r}",)
+    _only_gets(fake)
+
+
+def test_check_gate_repo_read_error_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _repo_fails(**kw: object) -> subprocess.CompletedProcess[str]:
+        assert kw["method"] == "GET"
+        return _cp(rc=1, stderr="HTTP 404: Not Found")
+
+    monkeypatch.setattr(create_ops, "_api", _repo_fails)
+    lines: list[str] = []
+    summary = _check_default(fake=FakeGitHub(), lines=lines)
+    assert summary.exit_code == 3
+    assert lines == [
+        f"check merge-gate ruleset {create_ops._gate_ruleset_name('main')!r} on acme/r",
+        "UNKNOWN merge-gate ruleset: could not verify: HTTP 404: Not Found",
+    ]
+
+    fake = FakeGitHub([_live_default()])
+    fake.default_branch = ""
+    monkeypatch.setattr(create_ops, "_api", fake)
+    summary = _check_default(fake, [])
+    assert summary.exit_code == 3
+    assert "cannot read the default branch of acme/r" in summary.unknowns[0]
+
+
+def test_check_gate_default_branch_unreadable_bypass_exits_3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _live_default()
+    del live["bypass_actors"]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    assert _check_default(fake, lines).exit_code == 3
+    assert any(
+        line.startswith("UNKNOWN default-branch ruleset: could not verify: bypass")
+        for line in lines
+    )
+
+
+def test_check_gate_non_default_branch_named_like_default_is_merge_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7, branch="main"), _live_default()])
+    fake.default_branch = "trunk"
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert summary.exit_code == 0
+    assert summary.ruleset_id == 7
+    assert lines[-1] == "PASS  merge-gate ruleset"
+
+
+def test_cli_check_gate_default_branch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    fake = _cli_remove_setup(monkeypatch, [_live_default()])
+    assert main([*argv, "--languages", "go"]) == 0
+    out = capsys.readouterr().out
+    assert "PASS  default-branch ruleset" in out
+    assert f"ruleset: {DEFAULT_NAME}" in out and "found: True" in out
+
+    seen: list[tuple[Path, str]] = []
+
+    def _resolve(repo_dir: Path, repo: str, **_kw: object) -> list[str]:
+        seen.append((repo_dir, repo))
+        return ["go"]
+
+    monkeypatch.setattr("repo_scaffold.cli.resolve_languages_for_repo", _resolve)
+    assert main(argv) == 0
+    assert seen == [(Path.cwd(), "acme/r")]
+    capsys.readouterr()
+
+    assert main([*argv, "--languages", "python"]) == 1
+    assert "required_status_checks missing 'python (lint)'" in capsys.readouterr().out
+
+    assert main([*argv, "--languages", "go", "--approvals", "0"]) == 1
+    assert "expected 0 got 1" in capsys.readouterr().out
+
+    fake.rulesets = []
+    assert main([*argv, "--languages", "go"]) == 1
+    assert "found: False" in capsys.readouterr().out
+    assert fake.writes == []

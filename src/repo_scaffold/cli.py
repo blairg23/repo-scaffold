@@ -6,6 +6,7 @@ import io
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1073,8 +1074,9 @@ def build_parser() -> argparse.ArgumentParser:
     check_gate_cmd = check_sub.add_parser(
         "gate",
         help=(
-            "Read-only: check the merge-gate ruleset on one branch (exit 0 clean, "
-            "1 drift or missing, 3 could not verify)"
+            "Read-only: check the gate on one branch: the merge-gate ruleset, or "
+            "the managed default-branch ruleset when --branch is the default "
+            "branch (exit 0 clean, 1 drift or missing, 3 could not verify)"
         ),
     )
     check_gate_cmd.add_argument(
@@ -1096,6 +1098,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Expected required approving review count (default: the profile's)",
+    )
+    check_gate_cmd.add_argument(
+        "--languages",
+        default=None,
+        help=(
+            "Comma-separated languages whose CI checks the default-branch ruleset "
+            "must require (only used when --branch is the default branch; "
+            "default: the repo's configured or detected languages)"
+        ),
     )
 
     check_templates_cmd = check_sub.add_parser(
@@ -2992,6 +3003,20 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        check_languages: list[str] | Callable[[], list[str]]
+        if ns.languages:
+            check_languages = list(_parse_languages_or_die(parser, ns.languages))
+        else:
+            # Resolved only when --branch is the default branch.
+            check_repo = str(ns.repo)
+
+            def check_languages() -> list[str]:
+                return resolve_languages_for_repo(
+                    Path.cwd(),
+                    check_repo,
+                    warn=lambda line: print(line, file=sys.stderr),
+                )
+
         try:
             gate_check = check_gate_ruleset(
                 repo_dir=Path.cwd(),
@@ -2999,12 +3024,13 @@ def main(argv: list[str] | None = None) -> int:
                 branch=ns.branch,
                 gate=check_profile,
                 out=print,
+                languages=check_languages,
             )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
         except RuntimeError as exc:
-            print(f"UNKNOWN merge-gate ruleset: could not verify: {exc}")
+            print(f"UNKNOWN gate ruleset: could not verify: {exc}")
             return 3
         print()
         print("Summary:")
