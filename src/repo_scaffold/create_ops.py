@@ -70,6 +70,18 @@ class ConfigsSyncResult:
 ROOK_APP_INTEGRATION_ID = 5973496
 ROOK_APPROVED_CONTEXT = "rook-approved"
 
+# The `github-actions` App (GET /apps/github-actions -> id 15368, checked
+# 2026-12-17). Under a gate, the always-required SOP checks are pinned to it so
+# a commit status posted with a personal token cannot satisfy them (#397).
+GITHUB_ACTIONS_APP_INTEGRATION_ID = 15368
+
+_ALWAYS_REQUIRED_CONTEXTS: list[str] = ["check-sop", "validate-pr"]
+
+ACTIONS_PINNED_CHECKS: tuple[tuple[str, int], ...] = tuple(
+    (context, GITHUB_ACTIONS_APP_INTEGRATION_ID)
+    for context in _ALWAYS_REQUIRED_CONTEXTS
+)
+
 
 @dataclass(frozen=True)
 class GateProfile:
@@ -91,14 +103,19 @@ class GateProfile:
 GATE_PROFILES: dict[str, GateProfile] = {
     "rook": GateProfile(
         name="rook",
-        app_checks=((ROOK_APPROVED_CONTEXT, ROOK_APP_INTEGRATION_ID),),
+        app_checks=ACTIONS_PINNED_CHECKS
+        + ((ROOK_APPROVED_CONTEXT, ROOK_APP_INTEGRATION_ID),),
     ),
 }
 
-# Contexts a gate profile pins to an App. `rs pr status` refuses to post these
-# without --allow-gate-context: they are the merge gate itself.
+# Contexts a gate profile pins to a reviewer App. `rs pr status` refuses to
+# post these without --allow-gate-context: they are the merge gate itself. The
+# Actions-pinned SOP checks are not in this set; they are ordinary CI checks.
 GATE_STATUS_CONTEXTS: frozenset[str] = frozenset(
-    context for profile in GATE_PROFILES.values() for context, _ in profile.app_checks
+    context
+    for profile in GATE_PROFILES.values()
+    for context, integration_id in profile.app_checks
+    if integration_id != GITHUB_ACTIONS_APP_INTEGRATION_ID
 )
 
 
@@ -204,8 +221,6 @@ _LANGUAGE_CI_CONTEXT: dict[str, list[str]] = {
     "go": ["go"],
     "gin": ["go"],
 }
-
-_ALWAYS_REQUIRED_CONTEXTS: list[str] = ["check-sop", "validate-pr"]
 
 
 def _pull_request_rule_parameters(gate: GateProfile | None) -> dict[str, object]:
@@ -1170,21 +1185,50 @@ def _check_gate_ruleset(
     branch: str,
     gate: GateProfile,
     out: Callable[[str], None],
+    languages: list[str] | Callable[[], list[str]] | None = None,
 ) -> GateCheckSummary:
-    """Read-only: compare the branch's gate ruleset with what apply gate sends.
+    """Read-only: compare the branch's gate ruleset with what apply sends.
 
-    Uses the same payload builder and ``_ruleset_drift`` as ``apply gate``, so
-    check and apply cannot disagree. Only GET requests are made. A failed or
-    unreadable read is UNKNOWN (exit 3), never PASS.
+    On a non-default branch the gate is the ``merge-gate <branch>`` ruleset
+    ``apply gate`` makes. On the default branch it is the managed
+    default-branch ruleset ``apply rules --gate`` makes (#397). Either way the
+    desired payload comes from the same builder apply uses and is compared with
+    ``_ruleset_drift``, so check and apply cannot disagree. Only GET requests
+    are made. A failed or unreadable read is UNKNOWN (exit 3), never PASS.
+
+    ``languages`` (a list, or a callable resolved only when needed) sets the
+    language CI contexts expected on the default-branch ruleset.
     """
     if not _is_plain_branch_name(branch):
         raise ValueError(f"--branch must be a plain branch name, got {branch!r}.")
-    desired = _gate_ruleset_payload(branch=branch, gate=gate)
+
+    default_branch: object = None
+    repo_error: str | None = None
+    try:
+        default_branch = _get_repo_info(repo_dir=repo_dir, env=env, repo=repo).get(
+            "default_branch"
+        )
+    except RuntimeError as exc:
+        repo_error = str(_rulesets_api_error(str(exc), "loading repository failed"))
+    if repo_error is None and (
+        not isinstance(default_branch, str) or not default_branch
+    ):
+        repo_error = f"cannot read the default branch of {repo}"
+
+    is_default = repo_error is None and branch == default_branch
+    label = "default-branch ruleset" if is_default else "merge-gate ruleset"
+    if is_default:
+        langs = languages() if callable(languages) else languages
+        desired: dict[str, object] = json.loads(
+            _default_branch_ruleset_payload(languages=langs or None, gate=gate)
+        )
+    else:
+        desired = _gate_ruleset_payload(branch=branch, gate=gate)
     name = str(desired["name"])
-    out(f"check merge-gate ruleset {name!r} on {repo}")
+    out(f"check {label} {name!r} on {repo}")
 
     def _unknown(reason: str, ruleset_id: int | None = None) -> GateCheckSummary:
-        line = f"UNKNOWN merge-gate ruleset: could not verify: {reason}"
+        line = f"UNKNOWN {label}: could not verify: {reason}"
         out(line)
         return GateCheckSummary(
             repo=repo,
@@ -1196,13 +1240,15 @@ def _check_gate_ruleset(
             unknowns=(line,),
         )
 
+    if repo_error is not None:
+        return _unknown(repo_error)
     try:
         listed = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
     except RuntimeError as exc:
         return _unknown(str(_rulesets_api_error(str(exc), "listing rulesets failed")))
     matches = [item for item in listed if item.get("name") == name]
     if not matches:
-        out(f"DRIFT merge-gate ruleset: no ruleset named {name!r}")
+        out(f"DRIFT {label}: no ruleset named {name!r}")
         return GateCheckSummary(
             repo=repo,
             branch=branch,
@@ -1214,7 +1260,7 @@ def _check_gate_ruleset(
         )
     if len(matches) > 1:
         detail = f"{len(matches)} rulesets named {name!r}"
-        out(f"DRIFT merge-gate ruleset: {detail}")
+        out(f"DRIFT {label}: {detail}")
         return GateCheckSummary(
             repo=repo,
             branch=branch,
@@ -1238,23 +1284,20 @@ def _check_gate_ruleset(
         )
 
     out(f"ruleset id: {ruleset_id}")
-    for label, value in _gate_check_fields(actual, gate):
-        out(f"  {label}: {value}")
+    for field_label, value in _gate_check_fields(actual, gate):
+        out(f"  {field_label}: {value}")
     drifts: list[str] = []
     unknowns: list[str] = []
     for detail in _ruleset_drift(desired, actual):
         if _is_unknown_detail(detail):
-            line = (
-                "UNKNOWN merge-gate ruleset: could not verify: "
-                f"{detail[len(_UNKNOWN_PREFIX):]}"
-            )
+            line = f"UNKNOWN {label}: could not verify: {detail[len(_UNKNOWN_PREFIX):]}"
             unknowns.append(line)
             out(line)
         else:
             drifts.append(detail)
-            out(f"DRIFT merge-gate ruleset: {detail}")
+            out(f"DRIFT {label}: {detail}")
     if not drifts and not unknowns:
-        out("PASS  merge-gate ruleset")
+        out(f"PASS  {label}")
     return GateCheckSummary(
         repo=repo,
         branch=branch,
@@ -1273,8 +1316,9 @@ def check_gate_ruleset(
     branch: str,
     gate: GateProfile,
     out: Callable[[str], None] = print,
+    languages: list[str] | Callable[[], list[str]] | None = None,
 ) -> GateCheckSummary:
-    """Read-only check of the merge-gate ruleset on one branch."""
+    """Read-only check of the gate ruleset on one branch (default branch too)."""
     _ensure_tools()
     env = _build_env(repo_dir)
     _ensure_gh_auth(repo_dir, env)
@@ -1285,6 +1329,7 @@ def check_gate_ruleset(
         branch=branch,
         gate=gate,
         out=out,
+        languages=languages,
     )
 
 

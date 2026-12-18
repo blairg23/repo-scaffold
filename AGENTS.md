@@ -381,7 +381,9 @@ poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
 
 # Bot merge gate: `rook` profile = 1 approval (override --approvals N), stale-review
 # dismissal, last-push approval, required check `rook-approved` pinned to the
-# rook-meowy-review App (integration_id 5973496), and an EMPTY bypass list
+# rook-meowy-review App (integration_id 5973496), `check-sop` + `validate-pr` pinned to
+# the github-actions App (integration_id 15368, so a PAT status can't fake them; a
+# missing or different pin is drift), and an EMPTY bypass list
 # (`bypass_actors: []` is sent on every POST/PUT, so an update clears hand-added actors).
 # `require_extra_approval_for_unattributed_changes` is sent explicitly (GitHub defaults it
 # to true). With --approvals 0, last-push and unattributed-change approval are both
@@ -401,9 +403,13 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove [--apply]
 # Read-only check of that branch's gate ruleset (only GETs; same name/target match and the
 # same payload + drift compare as apply gate). Prints enforcement, target refs, bypass_actors,
-# rook-approved integration_id and approval count. Exit 0 clean, 1 drift or no ruleset,
+# pinned checks' integration_ids and approval count. Exit 0 clean, 1 drift or no ruleset,
 # 3 could not verify (failed/unreadable read, or bypass_actors not returned).
+# --branch = the default branch checks `default-branch (managed by repo-scaffold)` against
+# the apply rules --gate payload instead (same drift logic, fields and exit codes; language
+# checks from --languages, else repo config/detection).
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
+poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages go] [--approvals N]
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]
