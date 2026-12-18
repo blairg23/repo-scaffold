@@ -19,6 +19,7 @@ from .backlog_ops import (
     resolve_authenticated_login,
     resolve_project_target_for_auth_check,
 )
+from .create_ops import GATE_PROFILES as GATE_PROFILE_NAMES
 from .create_ops import (
     ConfigsCheckSummary,
     ConfigsSyncResult,
@@ -26,11 +27,13 @@ from .create_ops import (
     SettingsCheckSummary,
     TemplatesCheckSummary,
     TemplatesSyncResult,
+    apply_gate_ruleset,
     apply_repository_settings,
     check_repository_configs,
     check_repository_settings,
     check_repository_templates,
     create_repository,
+    resolve_gate_profile,
     sync_repository_configs,
     sync_repository_ruleset,
     sync_repository_templates,
@@ -697,12 +700,31 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parent = argparse.ArgumentParser(add_help=False)
     _add_overwrite_policy_args(apply_parent)
 
+    def _add_gate_profile_args(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--gate",
+            choices=sorted(GATE_PROFILE_NAMES),
+            default=None,
+            help=(
+                "Bot merge-gate profile for the default-branch ruleset: required "
+                "approvals, dismiss stale reviews, last-push approval, and app-pinned "
+                "required checks (rook: rook-approved pinned to App 5973496). "
+                "Omit for the default profile."
+            ),
+        )
+        sub.add_argument(
+            "--approvals",
+            type=int,
+            default=None,
+            help="Override the gate profile's required approving review count",
+        )
+
     apply_cmd = subparsers.add_parser(
         "apply", help="Apply capabilities to an existing repo"
     )
     apply_sub = apply_cmd.add_subparsers(
         dest="apply_command",
-        metavar="{templates,ci,dependabot,backlog,rules,settings}",
+        metavar="{templates,ci,dependabot,backlog,rules,settings,gate}",
         required=True,
     )
 
@@ -808,6 +830,42 @@ def build_parser() -> argparse.ArgumentParser:
         dest="do_apply",
         help="Execute commands instead of only printing them",
     )
+    _add_gate_profile_args(apply_rules)
+
+    apply_gate_cmd = apply_sub.add_parser(
+        "gate",
+        parents=[apply_parent],
+        help=(
+            "Preview or create/update a merge-gate ruleset on one branch "
+            "(reviews + app-pinned required checks only)"
+        ),
+    )
+    apply_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    apply_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    apply_gate_cmd.add_argument(
+        "--profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook)",
+    )
+    apply_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Override the profile's required approving review count",
+    )
+    apply_gate_cmd.add_argument(
+        "--apply",
+        action="store_true",
+        dest="do_apply",
+        help="Create/update the ruleset instead of only previewing it",
+    )
 
     apply_settings_cmd = apply_sub.add_parser(
         "settings",
@@ -848,6 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="all_repos",
         help="Target every repo in the local registry",
     )
+    _add_gate_profile_args(check_rules)
 
     check_templates_cmd = check_sub.add_parser(
         "templates",
@@ -2550,14 +2609,47 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  required status checks: {', '.join(langs)}")
         return 0
 
+    if ns.mode == "apply" and ns.apply_command == "gate":
+        preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
+        try:
+            gate_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert gate_profile is not None
+            gate_result = apply_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=gate_profile,
+                dry_run=preview_only,
+                out=print,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_result.repo}")
+        print(f"  branch: {gate_result.branch}")
+        print(f"  ruleset: {gate_result.ruleset_name}")
+        print(f"  action: {gate_result.action}")
+        print(f"  drift items: {len(gate_result.drifts)}")
+        if preview_only:
+            print("  mode: dry-run")
+        return 0
+
     if ns.mode == "apply" and ns.apply_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            rules_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
         failures = 0
         for target_repo, repo_dir in targets:
+            gate_kwargs = {"gate": rules_gate} if rules_gate else {}
             try:
                 apply_repository_settings(
                     repo_dir=repo_dir,
@@ -2570,6 +2662,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **gate_kwargs,
                 )
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
@@ -2592,8 +2685,14 @@ def main(argv: list[str] | None = None) -> int:
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            check_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         total_failed = 0
         for target_repo, repo_dir in targets:
+            check_gate_kwargs = {"gate": check_gate} if check_gate else {}
             try:
                 check_summary: SettingsCheckSummary = check_repository_settings(
                     repo_dir=repo_dir,
@@ -2604,6 +2703,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **check_gate_kwargs,
                 )
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)

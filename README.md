@@ -243,6 +243,25 @@ Behavior:
 
 If `--repo` is omitted, resolves from `GH_REPO` or `GITHUB_ORG` + `GITHUB_REPO` from env/`.env`.
 
+### Bot merge gate (`--gate`, `apply gate`)
+
+The `rook` gate profile makes merges wait for Rook's GitHub App (`rook-meowy-review`, App ID 5973496):
+
+- `required_approving_review_count: 1` (override with `--approvals N`), stale-review dismissal on, last-push approval on
+- required status check `rook-approved` pinned to `integration_id: 5973496`, so only a check run from that App satisfies it
+
+```bash
+# Preview the default-branch ruleset with the gate profile (no writes)
+poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run
+# Report drift on every gate field
+poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook
+# Gate one branch only (pilot); previews unless --apply, idempotent on re-run
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --apply
+```
+
+`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Without `--gate`, `apply rules` and `check rules` behave exactly as before. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
+
 ### `project`
 
 Manage GitHub Projects directly.
