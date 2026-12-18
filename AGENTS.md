@@ -342,6 +342,9 @@ poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
 # dismissal, last-push approval, required check `rook-approved` pinned to the
 # rook-meowy-review App (integration_id 5973496), and an EMPTY bypass list
 # (`bypass_actors: []` is sent on every POST/PUT, so an update clears hand-added actors).
+# `require_extra_approval_for_unattributed_changes` is sent explicitly (GitHub defaults it
+# to true). With --approvals 0, last-push and unattributed-change approval are both
+# sent false, so only the pinned `rook-approved` check gates the merge.
 # Without --gate, apply/check rules behave exactly as before.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run   # preview
 poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook             # drift on every gate field

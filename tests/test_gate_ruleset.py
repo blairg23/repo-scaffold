@@ -483,7 +483,8 @@ def test_apply_settings_dry_run_with_gate_shows_pinned_payload() -> None:
     text = "\n".join(lines)
     assert (
         "gate profile 'rook' (1 approvals, dismiss stale reviews True, "
-        "last push approval True, rook-approved pinned to app 5973496)" in text
+        "last push approval True, unattributed-change approval True, "
+        "rook-approved pinned to app 5973496)" in text
     )
     assert '"integration_id": 5973496' in text
     assert "0 approvals" not in text
@@ -1198,6 +1199,8 @@ def test_check_gate_clean_prints_fields_and_exits_0(
         "  bypass_actors: []",
         "  required check 'rook-approved': integration_id 5973496",
         "  required approvals: 1",
+        "  require_last_push_approval: True",
+        "  require_extra_approval_for_unattributed_changes: True",
         "PASS  merge-gate ruleset",
     ]
     _only_gets(fake)
@@ -1450,3 +1453,89 @@ def test_cli_check_gate_auth_failure_exits_3(
     monkeypatch.setattr(create_ops, "_ensure_gh_auth", _no_auth)
     assert main(["check", "gate", "--repo", "acme/r", "--branch", PILOT]) == 3
     assert "could not verify: Authenticate first" in capsys.readouterr().out
+
+
+# --- approvals 0: review-only flags off (#384 T1b) -------------------------
+
+
+def _pr_params(payload: dict[str, object]) -> dict[str, object]:
+    rules = payload["rules"]
+    assert isinstance(rules, list)
+    (rule,) = [r for r in rules if r["type"] == "pull_request"]
+    params = rule["parameters"]
+    assert isinstance(params, dict)
+    return params
+
+
+def test_gate_payload_sends_unattributed_flag_explicitly() -> None:
+    params = _pr_params(create_ops._gate_ruleset_payload(branch=PILOT, gate=ROOK))
+    assert params["require_last_push_approval"] is True
+    assert params["require_extra_approval_for_unattributed_changes"] is True
+
+
+def test_approvals_zero_turns_off_review_only_flags() -> None:
+    gate = resolve_gate_profile("rook", approvals=0)
+    assert gate is not None
+    assert gate.required_approving_review_count == 0
+    assert gate.require_last_push_approval is False
+    assert gate.require_extra_approval_for_unattributed_changes is False
+    assert gate.app_checks == ROOK.app_checks
+    params = _pr_params(create_ops._gate_ruleset_payload(branch=PILOT, gate=gate))
+    assert params["required_approving_review_count"] == 0
+    assert params["require_last_push_approval"] is False
+    assert params["require_extra_approval_for_unattributed_changes"] is False
+
+
+@pytest.mark.parametrize("approvals", [1, 2])
+def test_approvals_above_zero_keeps_review_only_flags(approvals: int) -> None:
+    gate = resolve_gate_profile("rook", approvals=approvals)
+    assert gate is not None
+    assert gate.require_last_push_approval is True
+    assert gate.require_extra_approval_for_unattributed_changes is True
+
+
+def test_default_payload_without_gate_omits_unattributed_flag() -> None:
+    params = create_ops._pull_request_rule_parameters(None)
+    assert "require_extra_approval_for_unattributed_changes" not in params
+
+
+def test_ruleset_drift_flags_github_default_unattributed_on_approvals_zero() -> None:
+    # The live #384 pilot ruleset: approvals 0 but GitHub's defaults left both
+    # review-only flags on. Drift must show it so apply rewrites them.
+    gate = resolve_gate_profile("rook", approvals=0)
+    assert gate is not None
+    desired = create_ops._gate_ruleset_payload(branch=PILOT, gate=gate)
+    actual = _live_copy(create_ops._gate_ruleset_payload(branch=PILOT, gate=ROOK))
+    _pr_params(actual)["required_approving_review_count"] = 0
+    drifts = create_ops._ruleset_drift(desired, actual)
+    assert any("require_last_push_approval" in d for d in drifts)
+    assert any("require_extra_approval_for_unattributed_changes" in d for d in drifts)
+    assert not any("required_approving_review_count" in d for d in drifts)
+
+
+def test_check_gate_approvals_zero_passes_on_applied_value_and_prints_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = resolve_gate_profile("rook", approvals=0)
+    assert gate is not None
+    live = _live_copy(create_ops._gate_ruleset_payload(branch=PILOT, gate=gate))
+    live["id"] = 7
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines, gate)
+    assert summary.exit_code == 0
+    assert "  require_last_push_approval: False" in lines
+    assert "  require_extra_approval_for_unattributed_changes: False" in lines
+    _only_gets(fake)
+
+    stale = _our_gate(rid=7)  # approvals 1 defaults: both flags True
+    _pr_params(stale)["required_approving_review_count"] = 0
+    fake = FakeGitHub([stale])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines = []
+    summary = _check(fake, lines, gate)
+    assert summary.exit_code == 1
+    assert any(
+        "require_extra_approval_for_unattributed_changes" in d for d in summary.drifts
+    )

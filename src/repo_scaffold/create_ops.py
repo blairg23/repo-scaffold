@@ -79,6 +79,9 @@ class GateProfile:
     required_approving_review_count: int = 1
     dismiss_stale_reviews_on_push: bool = True
     require_last_push_approval: bool = True
+    # GitHub defaults this to true when the key is omitted. An App reviewer can
+    # never satisfy it, so the gate sends it explicitly (#384 T1b).
+    require_extra_approval_for_unattributed_changes: bool = True
     # (context, integration_id) pairs: checks that only one App may satisfy.
     app_checks: tuple[tuple[str, int], ...] = ()
     # Extra unpinned contexts required on top of the baseline/language map.
@@ -114,11 +117,21 @@ def resolve_gate_profile(
     if approvals is not None:
         if approvals < 0 or approvals > 10:
             raise RuntimeError("--approvals must be between 0 and 10.")
+        # With zero required approvals there is no approval for "last push" or
+        # "unattributed changes" to attach to; leaving either on still blocks
+        # the merge on a review nobody is asked for (#384 T1b). The pinned
+        # app check is then the only thing that gates the merge.
+        needs_review = approvals > 0
         profile = GateProfile(
             name=profile.name,
             required_approving_review_count=approvals,
             dismiss_stale_reviews_on_push=profile.dismiss_stale_reviews_on_push,
-            require_last_push_approval=profile.require_last_push_approval,
+            require_last_push_approval=(
+                profile.require_last_push_approval and needs_review
+            ),
+            require_extra_approval_for_unattributed_changes=(
+                profile.require_extra_approval_for_unattributed_changes and needs_review
+            ),
             app_checks=profile.app_checks,
             extra_contexts=profile.extra_contexts,
         )
@@ -196,7 +209,7 @@ _ALWAYS_REQUIRED_CONTEXTS: list[str] = ["check-sop", "validate-pr"]
 
 
 def _pull_request_rule_parameters(gate: GateProfile | None) -> dict[str, object]:
-    return {
+    params: dict[str, object] = {
         "allowed_merge_methods": ["squash"],
         "dismiss_stale_reviews_on_push": (
             gate.dismiss_stale_reviews_on_push if gate else False
@@ -210,6 +223,12 @@ def _pull_request_rule_parameters(gate: GateProfile | None) -> dict[str, object]
         ),
         "required_review_thread_resolution": True,
     }
+    if gate:
+        # Only gate rulesets send this; the default-branch payload is unchanged.
+        params["require_extra_approval_for_unattributed_changes"] = (
+            gate.require_extra_approval_for_unattributed_changes
+        )
+    return params
 
 
 def _required_status_check_entries(
@@ -1134,6 +1153,12 @@ def _gate_check_fields(
         else None
     )
     fields.append(("required approvals", repr(approvals)))
+    for key in (
+        "require_last_push_approval",
+        "require_extra_approval_for_unattributed_changes",
+    ):
+        flag = pr_params.get(key) if isinstance(pr_params, dict) else None
+        fields.append((key, repr(flag)))
     return fields
 
 
@@ -2685,7 +2710,9 @@ def _apply_settings(
                 f"[dry-run] sync managed default-branch ruleset with gate profile "
                 f"{gate.name!r} ({gate.required_approving_review_count} approvals, "
                 f"dismiss stale reviews {gate.dismiss_stale_reviews_on_push}, "
-                f"last push approval {gate.require_last_push_approval}"
+                f"last push approval {gate.require_last_push_approval}, "
+                f"unattributed-change approval "
+                f"{gate.require_extra_approval_for_unattributed_changes}"
                 f"{', ' + pins if pins else ''})"
             )
             payload = _default_branch_ruleset_payload(languages=languages, gate=gate)
