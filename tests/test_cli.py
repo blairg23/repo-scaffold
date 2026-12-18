@@ -27,6 +27,13 @@ def _isolate_cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def _pass_body_template_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover CLI plumbing with placeholder bodies; the body/template
+    gate itself (#359) is exercised for real in tests/test_body_validation.py."""
+    monkeypatch.setattr("repo_scaffold.cli.gate_body", lambda *, body, **_kw: (body, 0))
+
+
 def test_init_mode_supports_legacy_root_invocation(tmp_path: Path) -> None:
     out_dir = tmp_path / "demo"
     rc = main(

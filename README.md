@@ -299,13 +299,25 @@ Query and manage GitHub issues.
 ```bash
 poetry run repo-scaffold issue list --repo OWNER/REPO [--state open|closed|all] [--label LABEL] [--json]
 poetry run repo-scaffold issue view --repo OWNER/REPO --issue-number N [--json]
-poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT"] [--label L] [--assignee U]
+poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT" | --body-file F] [--template ticket|epic] [--label L] [--assignee U]
+poetry run repo-scaffold issue template --repo OWNER/REPO [--kind ticket|epic]
 poetry run repo-scaffold issue close --repo OWNER/REPO --issue-number N
 poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold issue comment --repo OWNER/REPO --issue-number N --body "TEXT"
 poetry run repo-scaffold issue label --repo OWNER/REPO --issue-number N [--add L] [--remove L]
 poetry run repo-scaffold issue assign --repo OWNER/REPO --issue-number N [--add USER] [--remove USER]
 ```
+
+**Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
+check the body against the target repo's issue/PR templates *before* any write to GitHub.
+Every `## ` heading of the template must be present and in order (emoji/case ignored),
+an Acceptance Criteria section needs at least one `- [ ]` item, and every literal heading
+the repo's `validate-issue.yml` / `validate-pr.yml` Action requires must appear verbatim.
+On failure the command exits 2, lists the missing sections and sends nothing. A repo
+without templates is checked against repo-scaffold's bundled templates. `issue template` /
+`pr template` print the exact template to start from. Bypass only with
+`--skip-template-check --reason "why"` (alias `--skip-body-check`); the reason is required
+and is appended to the body so the bypass is visible on GitHub.
 
 ---
 
@@ -316,7 +328,8 @@ Query and manage GitHub pull requests.
 ```bash
 poetry run repo-scaffold pr list --repo OWNER/REPO [--json]
 poetry run repo-scaffold pr view --repo OWNER/REPO --pr-number N [--json]
-poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT"] [--draft]
+poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT" | --body-file F] [--draft]
+poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID

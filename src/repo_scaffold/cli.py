@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .auth_tokens import is_placeholder_token, resolve_gh_token
 from .backlog_import import build_backlog_import_file
+from .body_validation import TemplateFetchError, gate_body, template_text
 from .backlog_ops import (
     BacklogApplySummary,
     IssueDetail,
@@ -518,6 +519,53 @@ def _add_scaffold_args(parser: argparse.ArgumentParser) -> None:
         "--out",
         help="Output path (default: $SCAFFOLD_OUTPUT_DIR/<name> or ./<name>)",
     )
+
+
+def _add_template_check_args(cmd: argparse.ArgumentParser, *, issue: bool) -> None:
+    """Flags for the client-side body/template check (#359)."""
+    if issue:
+        cmd.add_argument(
+            "--template",
+            default=None,
+            metavar="NAME",
+            help=(
+                "Issue template the body must follow (file stem, e.g. ticket or "
+                "epic). Default: any of the repo's templates; an 'epic' label "
+                "selects epic."
+            ),
+        )
+    cmd.add_argument(
+        "--skip-template-check",
+        "--skip-body-check",
+        "--no-validate",
+        dest="skip_template_check",
+        action="store_true",
+        help=(
+            "Send the body without the template check. Requires a non-empty "
+            "--reason, which is appended to the body."
+        ),
+    )
+    cmd.add_argument(
+        "--reason",
+        dest="skip_reason",
+        default=None,
+        help="Why the template check is skipped (required with --skip-template-check)",
+    )
+
+
+def _print_template(repo: str, token: str, kind: str, name: str | None) -> int:
+    """Print the exact template file a body must follow (#359)."""
+    try:
+        tpl, tset = template_text(repo, token, kind, name)
+    except (ValueError, TemplateFetchError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if tset.note:
+        print(tset.note, file=sys.stderr)
+    where = "bundled" if tset.source == "bundled" else repo
+    print(f"# template: {tpl.path} ({where})", file=sys.stderr)
+    sys.stdout.write(tpl.text if tpl.text.endswith("\n") else tpl.text + "\n")
+    return 0
 
 
 def _resolve_body(body: str | None, body_file: str | None) -> str | None:
@@ -1466,6 +1514,18 @@ def build_parser() -> argparse.ArgumentParser:
     issue_create_cmd.add_argument(
         "--assignee", action="append", dest="assignees", metavar="USER"
     )
+    _add_template_check_args(issue_create_cmd, issue=True)
+
+    issue_template_cmd = issue_sub.add_parser(
+        "template",
+        help="Print the repo's issue template (the body create/update must follow)",
+    )
+    issue_template_cmd.add_argument("--repo", required=True)
+    issue_template_cmd.add_argument(
+        "--kind",
+        default=None,
+        help="Template name (e.g. ticket, epic). Default: ticket",
+    )
 
     issue_close_cmd = issue_sub.add_parser("close", help="Close an issue")
     issue_close_cmd.add_argument("--repo", required=True)
@@ -1524,6 +1584,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read body from a UTF-8 file (mutually exclusive with --body)",
     )
     issue_update_cmd.add_argument("--state", choices=["open", "closed"], default=None)
+    _add_template_check_args(issue_update_cmd, issue=True)
 
     issue_delete_cmd = issue_sub.add_parser(
         "delete", help="Permanently delete an issue"
@@ -1650,6 +1711,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", default="main", help="Target branch (default: main)"
     )
     pr_create_cmd.add_argument("--draft", action="store_true")
+    _add_template_check_args(pr_create_cmd, issue=False)
+
+    pr_template_cmd = pr_sub.add_parser(
+        "template",
+        help="Print the repo's PR template (the body create/update must follow)",
+    )
+    pr_template_cmd.add_argument("--repo", required=True)
+    pr_template_cmd.add_argument(
+        "--kind", default=None, help="Template name when the repo has several"
+    )
 
     pr_update_cmd = pr_sub.add_parser("update", help="Update an existing pull request")
     pr_update_cmd.add_argument("--repo", required=True)
@@ -1669,6 +1740,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Set PR state to open or closed",
     )
+    _add_template_check_args(pr_update_cmd, issue=False)
 
     pr_resolve_cmd = pr_sub.add_parser(
         "resolve-thread", help="Resolve a PR review thread"
@@ -3438,12 +3510,28 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  #{i['number']} [{i['state']}] {i['title']}{suffix}")
             return 0
 
+        if ns.issue_command == "template":
+            return _print_template(target_repo, token, "issue", ns.kind)
+
         if ns.issue_command == "create":
+            checked_body, gate_rc = gate_body(
+                repo=target_repo,
+                token=token,
+                kind="issue",
+                body=_resolve_body(ns.body, ns.body_file) or "",
+                action="create issue",
+                template=ns.template,
+                labels=ns.labels,
+                skip=ns.skip_template_check,
+                reason=ns.skip_reason,
+            )
+            if checked_body is None:
+                return gate_rc
             cp = issue_create(
                 target_repo,
                 ns.title,
                 token,
-                body=_resolve_body(ns.body, ns.body_file) or "",
+                body=checked_body,
                 labels=ns.labels,
                 assignees=ns.assignees,
             )
@@ -3511,6 +3599,19 @@ def main(argv: list[str] | None = None) -> int:
             if ns.title is None and resolved_body is None and ns.state is None:
                 print("Provide at least --title, --body, or --state.", file=sys.stderr)
                 return 2
+            if resolved_body is not None:
+                resolved_body, gate_rc = gate_body(
+                    repo=target_repo,
+                    token=token,
+                    kind="issue",
+                    body=resolved_body,
+                    action=f"update issue #{ns.issue_number}",
+                    template=ns.template,
+                    skip=ns.skip_template_check,
+                    reason=ns.skip_reason,
+                )
+                if resolved_body is None:
+                    return gate_rc
             cp = issue_update(
                 target_repo,
                 ns.issue_number,
@@ -3711,11 +3812,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        if ns.pr_command == "template":
+            return _print_template(target_repo, token, "pr", ns.kind)
+
         if ns.pr_command == "create":
+            checked_body, gate_rc = gate_body(
+                repo=target_repo,
+                token=token,
+                kind="pr",
+                body=_resolve_body(ns.body, ns.body_file) or "",
+                action="create PR",
+                skip=ns.skip_template_check,
+                reason=ns.skip_reason,
+            )
+            if checked_body is None:
+                return gate_rc
             cp = pr_create(
                 target_repo,
                 title=ns.title,
-                body=_resolve_body(ns.body, ns.body_file) or "",
+                body=checked_body,
                 head=ns.head,
                 base=ns.base,
                 token=token,
@@ -3737,6 +3852,18 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            if resolved_body is not None:
+                resolved_body, gate_rc = gate_body(
+                    repo=target_repo,
+                    token=token,
+                    kind="pr",
+                    body=resolved_body,
+                    action=f"update PR #{ns.pr_number}",
+                    skip=ns.skip_template_check,
+                    reason=ns.skip_reason,
+                )
+                if resolved_body is None:
+                    return gate_rc
             cp = pr_update(
                 target_repo,
                 pr_number=ns.pr_number,
