@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Callable
+from typing import Any
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -110,7 +111,7 @@ from .github_api import (
     token_from_repo,
 )
 from .overwrite_policy import ApplySummary, OverwritePolicy, apply_files
-from .project_config import resolve_languages_for_repo
+from .project_config import code_quality_opt_out, resolve_languages_for_repo
 from .project_ops import (
     ProjectItemsSummary,
     ProjectListSummary,
@@ -323,6 +324,18 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
         return 1
     print(cp.stdout.strip())
     return 0
+
+
+def _code_quality_kwargs(
+    repo_dir: Path, repo: str, *, flag: bool = False
+) -> dict[str, Any]:
+    """``code_quality_opt_out`` kwarg for a check/apply call, empty when strict.
+
+    The opt-out is ``--no-code-quality`` or ``code_quality: false`` in the
+    repo's own .repo-scaffold.yml, read only from a verified clone (#403).
+    """
+    source = code_quality_opt_out(repo_dir, repo, flag=flag)
+    return {"code_quality_opt_out": source} if source is not None else {}
 
 
 def _resolve_repo_targets(
@@ -869,6 +882,19 @@ def build_parser() -> argparse.ArgumentParser:
             help="Override the gate profile's required approving review count",
         )
 
+    def _add_no_code_quality_arg(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--no-code-quality",
+            action="store_true",
+            dest="no_code_quality",
+            help=(
+                "One-off: leave the code_quality rule out of the default-branch "
+                "ruleset (check prints SKIP instead of drift when it is missing; "
+                "apply sends the ruleset without it). For a lasting opt-out put "
+                "'code_quality: false' in the repo's .repo-scaffold.yml."
+            ),
+        )
+
     apply_cmd = subparsers.add_parser(
         "apply", help="Apply capabilities to an existing repo"
     )
@@ -981,6 +1007,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute commands instead of only printing them",
     )
     _add_gate_profile_args(apply_rules)
+    _add_no_code_quality_arg(apply_rules)
 
     apply_gate_cmd = apply_sub.add_parser(
         "gate",
@@ -1070,6 +1097,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target every repo in the local registry",
     )
     _add_gate_profile_args(check_rules)
+    _add_no_code_quality_arg(check_rules)
 
     check_gate_cmd = check_sub.add_parser(
         "gate",
@@ -1110,6 +1138,7 @@ def build_parser() -> argparse.ArgumentParser:
             "default: the repo's configured or detected languages)"
         ),
     )
+    _add_no_code_quality_arg(check_gate_cmd)
 
     check_templates_cmd = check_sub.add_parser(
         "templates",
@@ -2967,7 +2996,7 @@ def main(argv: list[str] | None = None) -> int:
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
         failures = 0
         for target_repo, repo_dir in targets:
-            gate_kwargs = {"gate": rules_gate} if rules_gate else {}
+            gate_kwargs: dict[str, Any] = {"gate": rules_gate} if rules_gate else {}
             try:
                 apply_repository_settings(
                     repo_dir=repo_dir,
@@ -2979,6 +3008,9 @@ def main(argv: list[str] | None = None) -> int:
                         repo_dir,
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
+                    ),
+                    **_code_quality_kwargs(
+                        repo_dir, target_repo, flag=ns.no_code_quality
                     ),
                     **gate_kwargs,
                 )
@@ -3027,6 +3059,9 @@ def main(argv: list[str] | None = None) -> int:
                 gate=check_profile,
                 out=print,
                 languages=check_languages,
+                **_code_quality_kwargs(
+                    Path.cwd(), str(ns.repo), flag=ns.no_code_quality
+                ),
             )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
@@ -3058,7 +3093,9 @@ def main(argv: list[str] | None = None) -> int:
         total_failed = 0
         total_unverified = 0
         for target_repo, repo_dir in targets:
-            check_gate_kwargs = {"gate": check_gate} if check_gate else {}
+            check_gate_kwargs: dict[str, Any] = (
+                {"gate": check_gate} if check_gate else {}
+            )
             try:
                 check_summary: SettingsCheckSummary = check_repository_settings(
                     repo_dir=repo_dir,
@@ -3068,6 +3105,9 @@ def main(argv: list[str] | None = None) -> int:
                         repo_dir,
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
+                    ),
+                    **_code_quality_kwargs(
+                        repo_dir, target_repo, flag=ns.no_code_quality
                     ),
                     **check_gate_kwargs,
                 )
@@ -3135,6 +3175,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo=ns.repo,
                 out=print,
                 languages=list(langs) if langs else None,
+                **_code_quality_kwargs(Path.cwd(), ns.repo),
             )
         except CouldNotVerifyError as exc:
             print(f"could not verify {ns.repo}: {exc}", file=sys.stderr)
@@ -3317,6 +3358,7 @@ def main(argv: list[str] | None = None) -> int:
                             warn=lambda line: print(line, file=sys.stderr),
                         )
                     ),
+                    **_code_quality_kwargs(repo_dir, target_repo),
                 )
             except CouldNotVerifyError as exc:
                 print(f"could not verify {target_repo}: {exc}", file=sys.stderr)
@@ -3367,6 +3409,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **_code_quality_kwargs(repo_dir, target_repo),
                 )
                 applied += 1
             except RuntimeError as exc:

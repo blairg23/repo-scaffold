@@ -11,6 +11,7 @@ from typing import Callable
 from urllib.parse import quote
 
 from .auth_tokens import is_placeholder_token, resolve_gh_token
+from .project_config import CODE_QUALITY_KEY, CONFIG_FILENAME
 from .generator import build_config_files, build_template_files
 from .github_api import (
     branch_create as _github_branch_create,
@@ -595,6 +596,18 @@ def _clear_legacy_branch_protection(
     )
 
 
+_CODE_QUALITY_REJECTED_WARNING = (
+    "Warning: code_quality rule not supported on this repo; applying ruleset "
+    f"without it. Add '{CODE_QUALITY_KEY}: false' to {CONFIG_FILENAME} so check "
+    "does not report the missing rule as drift (#403)."
+)
+
+
+def _code_quality_skip_line(source: str) -> str:
+    """The SKIP line printed when the code_quality rule is opted out."""
+    return f"SKIP  code_quality: disabled by {source}"
+
+
 def _sync_default_branch_ruleset(
     *,
     repo_dir: Path,
@@ -604,7 +617,16 @@ def _sync_default_branch_ruleset(
     warn: Callable[[str], None] | None = None,
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> None:
+    """Create or update the managed default-branch ruleset.
+
+    ``code_quality_opt_out`` (``.repo-scaffold.yml`` or ``--no-code-quality``,
+    see ``code_quality_opt_out()``) sends the payload without the
+    code_quality rule straight away. Otherwise the full payload is tried first
+    and, when GitHub rejects code_quality, the fallback is sent with a warning
+    pointing at the config key (#403).
+    """
     emit_warn = warn if warn is not None else out
     managed_rulesets = [
         item
@@ -631,6 +653,9 @@ def _sync_default_branch_ruleset(
     fallback_payload = _default_branch_ruleset_payload(
         languages=languages, include_code_quality=False, gate=gate
     )
+    if code_quality_opt_out is not None:
+        out(_code_quality_skip_line(code_quality_opt_out))
+        payload = fallback_payload
 
     if managed_rulesets:
         ruleset_id = managed_rulesets[0].get("id")
@@ -638,10 +663,7 @@ def _sync_default_branch_ruleset(
             raise RuntimeError("Managed ruleset exists but is missing a numeric id.")
         endpoint = f"/repos/{repo}/rulesets/{ruleset_id}"
         if not _apply_payload(payload, "PUT", endpoint):
-            emit_warn(
-                "Warning: code_quality rule not supported on this repo; "
-                "applying ruleset without it."
-            )
+            emit_warn(_CODE_QUALITY_REJECTED_WARNING)
             cp2 = _api(
                 repo_dir=repo_dir,
                 env=env,
@@ -658,10 +680,7 @@ def _sync_default_branch_ruleset(
 
     endpoint = f"/repos/{repo}/rulesets"
     if not _apply_payload(payload, "POST", endpoint):
-        emit_warn(
-            "Warning: code_quality rule not supported on this repo; "
-            "applying ruleset without it."
-        )
+        emit_warn(_CODE_QUALITY_REJECTED_WARNING)
         cp2 = _api(
             repo_dir=repo_dir,
             env=env,
@@ -1223,18 +1242,14 @@ def _gate_check_fields(
     return fields
 
 
-_CODE_QUALITY_NOTE = (
-    "code_quality rule absent; apply rules leaves it out when GitHub rejects it "
-    "(repo not eligible), so it is not counted as drift (#401)"
-)
-
-
 def _lacks_code_quality_rule(ruleset: dict[str, object]) -> bool:
-    """True when the live ruleset's rule list has no code_quality rule.
+    """True when the live ruleset has a rule list with no code_quality rule.
 
-    ``apply rules`` drops code_quality when GitHub rejects it, and no read-only
-    call tells check whether a repo is eligible. A missing rule is therefore a
-    NOTE, not drift. A present but wrong rule is still drift.
+    A missing code_quality rule is drift unless the repo opts out with
+    ``code_quality: false`` in .repo-scaffold.yml or ``--no-code-quality``
+    (#403); then check prints a SKIP line instead. A present but wrong rule is
+    drift either way. A non-list ``rules`` returns False: that is reported as
+    invalid rules, never skipped.
     """
     rules = ruleset.get("rules")
     if not isinstance(rules, list):
@@ -1253,6 +1268,7 @@ def _check_gate_ruleset(
     gate: GateProfile,
     out: Callable[[str], None],
     languages: list[str] | Callable[[], list[str]] | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> GateCheckSummary:
     """Read-only: compare the branch's gate ruleset with what apply sends.
 
@@ -1265,6 +1281,11 @@ def _check_gate_ruleset(
 
     ``languages`` (a list, or a callable resolved only when needed) sets the
     language CI contexts expected on the default-branch ruleset.
+
+    On the default branch a missing code_quality rule is drift unless
+    ``code_quality_opt_out`` names what opted out (``.repo-scaffold.yml`` or
+    ``--no-code-quality``); then a SKIP line says which. A present
+    code_quality rule is always compared, so a wrong one is drift (#403).
     """
     if not _is_plain_branch_name(branch):
         raise ValueError(f"--branch must be a plain branch name, got {branch!r}.")
@@ -1351,14 +1372,18 @@ def _check_gate_ruleset(
             ruleset_id,
         )
 
-    if is_default and _lacks_code_quality_rule(actual):
-        # Compare against the payload apply falls back to (#401).
+    if (
+        is_default
+        and code_quality_opt_out is not None
+        and _lacks_code_quality_rule(actual)
+    ):
+        # Opted out: compare against the payload apply sends without it.
         desired = json.loads(
             _default_branch_ruleset_payload(
                 languages=langs or None, include_code_quality=False, gate=gate
             )
         )
-        out(f"NOTE  {label}: {_CODE_QUALITY_NOTE}")
+        out(_code_quality_skip_line(code_quality_opt_out))
 
     out(f"ruleset id: {ruleset_id}")
     for field_label, value in _gate_check_fields(actual, gate):
@@ -1394,6 +1419,7 @@ def check_gate_ruleset(
     gate: GateProfile,
     out: Callable[[str], None] = print,
     languages: list[str] | Callable[[], list[str]] | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> GateCheckSummary:
     """Read-only check of the gate ruleset on one branch (default branch too)."""
     _ensure_tools()
@@ -1407,6 +1433,7 @@ def check_gate_ruleset(
         gate=gate,
         out=out,
         languages=languages,
+        code_quality_opt_out=code_quality_opt_out,
     )
 
 
@@ -2259,12 +2286,55 @@ def _security_feature_status(
     return None
 
 
+def _code_quality_drift(
+    managed_rulesets: list[dict[str, object]], *, require: bool
+) -> list[str]:
+    """code_quality drift on every managed ruleset, not just the first.
+
+    A missing rule is drift when ``require`` (no opt-out). A present rule is
+    always checked, so a wrong one is drift even when opted out (#403). A
+    ruleset without a rule list is left to the main comparison.
+    """
+    drifts: list[str] = []
+    expected_tools = [{"tool": "CodeQL", "severity": "notes"}]
+    many = len(managed_rulesets) > 1
+    for ruleset in managed_rulesets:
+        rules = ruleset.get("rules")
+        if not isinstance(rules, list):
+            continue
+        ident = ruleset.get("id")
+        if not isinstance(ident, int):
+            ident = ruleset.get("name")
+        prefix = f"ruleset {ident!r}: " if many else ""
+        found = [
+            rule
+            for rule in rules
+            if isinstance(rule, dict) and rule.get("type") == "code_quality"
+        ]
+        if not found:
+            if require:
+                drifts.append(f"{prefix}missing rule: code_quality")
+            continue
+        parameters = found[-1].get("parameters")
+        if not isinstance(parameters, dict):
+            drifts.append(f"{prefix}code_quality rule parameters missing or invalid")
+            continue
+        tools = parameters.get("code_quality_tools")
+        if tools != expected_tools:
+            drifts.append(
+                f"{prefix}code_quality.code_quality_tools expected "
+                f"{expected_tools!r} got {tools!r}"
+            )
+    return drifts
+
+
 def _compare_ruleset_against_baseline(
     rulesets: list[dict[str, object]],
     *,
     default_branch: str,
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    require_code_quality: bool = True,
 ) -> list[str]:
     drifts: list[str] = []
     managed_rulesets = [
@@ -2275,6 +2345,7 @@ def _compare_ruleset_against_baseline(
 
     if len(managed_rulesets) > 1:
         drifts.append("multiple managed default-branch rulesets found")
+    drifts.extend(_code_quality_drift(managed_rulesets, require=require_code_quality))
 
     ruleset = managed_rulesets[0]
     if gate is not None:
@@ -2333,8 +2404,8 @@ def _compare_ruleset_against_baseline(
         "code_scanning",
         "copilot_code_review",
     ):
-        # code_quality is not listed: apply drops it where GitHub rejects it,
-        # so its absence is a NOTE printed by the caller (#401).
+        # code_quality is checked on every managed ruleset by
+        # _code_quality_drift above (#403).
         if required_rule not in rule_map:
             drifts.append(f"missing rule: {required_rule}")
 
@@ -2377,20 +2448,6 @@ def _compare_ruleset_against_baseline(
             if tools != expected_tools:
                 drifts.append(
                     "code_scanning.code_scanning_tools expected "
-                    f"{expected_tools!r} got {tools!r}"
-                )
-
-    code_quality_rule = rule_map.get("code_quality")
-    if isinstance(code_quality_rule, dict):
-        code_quality_parameters = code_quality_rule.get("parameters")
-        if not isinstance(code_quality_parameters, dict):
-            drifts.append("code_quality rule parameters missing or invalid")
-        else:
-            tools = code_quality_parameters.get("code_quality_tools")
-            expected_tools = [{"tool": "CodeQL", "severity": "notes"}]
-            if tools != expected_tools:
-                drifts.append(
-                    "code_quality.code_quality_tools expected "
                     f"{expected_tools!r} got {tools!r}"
                 )
 
@@ -2729,6 +2786,7 @@ def apply_repository_settings(
     warn: Callable[[str], None] | None = None,
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> None:
     _ensure_tools()
     env = _build_env(repo_dir)
@@ -2744,6 +2802,7 @@ def apply_repository_settings(
         warn=emit_warn,
         languages=languages,
         gate=gate,
+        code_quality_opt_out=code_quality_opt_out,
     )
 
 
@@ -2754,6 +2813,7 @@ def check_repository_settings(
     out: Callable[[str], None] = print,
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> SettingsCheckSummary:
     _ensure_tools()
     env = _build_env(repo_dir)
@@ -2765,6 +2825,7 @@ def check_repository_settings(
         out=out,
         languages=languages,
         gate=gate,
+        code_quality_opt_out=code_quality_opt_out,
     )
 
 
@@ -2855,9 +2916,12 @@ def _apply_settings(
     warn: Callable[[str], None],
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> None:
     out(f"{'[dry-run] ' if dry_run else ''}apply repository settings: {repo}")
     if dry_run:
+        if code_quality_opt_out is not None:
+            out(f"[dry-run] {_code_quality_skip_line(code_quality_opt_out)}")
         out("[dry-run] sync repository merge settings")
         out(f"[dry-run] create {_DEPENDABOT_YML_PATH} if not present")
         if gate is None:
@@ -2877,7 +2941,11 @@ def _apply_settings(
                 f"{gate.require_extra_approval_for_unattributed_changes}"
                 f"{', ' + pins if pins else ''})"
             )
-            payload = _default_branch_ruleset_payload(languages=languages, gate=gate)
+            payload = _default_branch_ruleset_payload(
+                languages=languages,
+                include_code_quality=code_quality_opt_out is None,
+                gate=gate,
+            )
             for line in payload.splitlines():
                 out(f"[dry-run]   {line}")
         out("[dry-run] remove legacy default-branch protection if present")
@@ -2924,6 +2992,7 @@ def _apply_settings(
         warn=warn,
         languages=languages,
         gate=gate,
+        code_quality_opt_out=code_quality_opt_out,
     )
 
     _clear_legacy_branch_protection(
@@ -2992,6 +3061,7 @@ def _check_settings(
     out: Callable[[str], None],
     languages: list[str] | None = None,
     gate: GateProfile | None = None,
+    code_quality_opt_out: str | None = None,
 ) -> SettingsCheckSummary:
     out(f"check repository settings: {repo}")
     try:
@@ -3064,13 +3134,17 @@ def _check_settings(
             for item in detailed_rulesets
             if _is_managed_ruleset_name(item.get("name"))
         ]
-        if managed and _lacks_code_quality_rule(managed[0]):
-            out(f"NOTE  {ruleset_label}: {_CODE_QUALITY_NOTE}")
+        # Every managed ruleset, not only the first (Rook's #402 nit).
+        if code_quality_opt_out is not None and any(
+            _lacks_code_quality_rule(item) for item in managed
+        ):
+            out(_code_quality_skip_line(code_quality_opt_out))
         ruleset_drifts = _compare_ruleset_against_baseline(
             detailed_rulesets,
             default_branch=default_branch,
             languages=languages,
             gate=gate,
+            require_code_quality=code_quality_opt_out is None,
         )
         if ruleset_drifts:
             failed += 1

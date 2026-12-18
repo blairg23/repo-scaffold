@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Callable
 
 CONFIG_FILENAME = ".repo-scaffold.yml"
+# Top-level key: `code_quality: false` opts the repo out of the code_quality
+# ruleset rule, so check does not count its absence as drift (#403).
+CODE_QUALITY_KEY = "code_quality"
+CODE_QUALITY_FLAG = "--no-code-quality"
+_FALSE_VALUES = {"false", "no", "off"}
 
 DEFAULT_STATUS_OPTIONS: list[dict[str, str]] = [
     {"name": "Todo", "color": "GRAY"},
@@ -49,6 +54,8 @@ class ProjectConfig:
     statuses: list[StatusOption]
     workflows: dict[str, str]
     languages: list[str] = field(default_factory=list)
+    # False = the repo opts out of the code_quality ruleset rule (#403).
+    code_quality: bool = True
 
 
 def default_config() -> ProjectConfig:
@@ -99,6 +106,8 @@ def save_config(config: ProjectConfig, path: Path) -> None:
         lines.append("  languages:")
         for lang in config.languages:
             lines.append(f"    - {lang}")
+    if not config.code_quality:
+        lines.append(f"{CODE_QUALITY_KEY}: false")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -114,6 +123,7 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
     statuses: list[StatusOption] = []
     workflows: dict[str, str] = {}
     languages: list[str] = []
+    code_quality = True
     section: str | None = None
     current: dict[str, str] = {}
 
@@ -126,6 +136,10 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
         indent = len(line) - len(stripped)
 
         if indent == 0:
+            key, sep, value = stripped.partition(":")
+            if sep and key.strip() == CODE_QUALITY_KEY:
+                code_quality = _parse_code_quality_value(value)
+            section = None
             continue
 
         if indent == 2:
@@ -176,7 +190,18 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
             {**defaults.workflows, **workflows} if workflows else defaults.workflows
         ),
         languages=languages if languages else defaults.languages,
+        code_quality=code_quality,
     )
+
+
+def _parse_code_quality_value(raw: str) -> bool:
+    """Only an explicit false/no/off opts out. Anything else (including a typo
+    or an empty value) keeps the strict default, so a bad edit never silently
+    turns the check off."""
+    value = raw.split("#", 1)[0].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    return value.strip().lower() not in _FALSE_VALUES
 
 
 def resolve_languages(repo_dir: Path) -> list[str]:
@@ -194,14 +219,113 @@ def resolve_languages(repo_dir: Path) -> list[str]:
 def local_dir_matches_repo(repo_dir: Path, repo: str) -> bool:
     """Best-effort check that repo_dir is actually a local clone of owner/repo,
     by looking for `repo` in the directory's .git/config remote URLs."""
-    git_config = repo_dir / ".git" / "config"
-    if not git_config.exists():
+    git_config = _git_config_path(repo_dir)
+    if git_config is None or not git_config.exists():
         return False
     try:
         text = git_config.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
     return repo.lower() in text.lower()
+
+
+_REMOTE_URL_RE = re.compile(r"^\s*url\s*=\s*(\S+)\s*$", re.MULTILINE)
+
+
+def _remote_repo_id(url: str) -> str | None:
+    """``owner/repo`` (lowercase) from a GitHub-style remote URL, else None.
+
+    Handles https://host/owner/repo(.git), ssh://git@host/owner/repo and
+    git@host:owner/repo. Credentials in the URL are ignored.
+    """
+    url = url.strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[: -len(".git")]
+    if "://" in url:
+        path = url.split("://", 1)[1].partition("/")[2]
+    elif ":" in url and "@" in url.split(":", 1)[0]:
+        path = url.split(":", 1)[1]
+    else:
+        return None
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2:
+        return None
+    return f"{parts[0]}/{parts[1]}".lower()
+
+
+def local_dir_is_clone_of(repo_dir: Path, repo: str) -> bool:
+    """Strict check: some remote URL in repo_dir's git config is exactly
+    `repo` (owner/repo, case-insensitive). Unlike local_dir_matches_repo, a
+    clone of acme/widgets-tools is not a clone of acme/widgets."""
+    git_config = _git_config_path(repo_dir)
+    if git_config is None or not git_config.is_file():
+        return False
+    try:
+        text = git_config.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    want = repo.strip().lower()
+    return any(
+        _remote_repo_id(m.group(1)) == want for m in _REMOTE_URL_RE.finditer(text)
+    )
+
+
+def _git_config_path(repo_dir: Path) -> Path | None:
+    """Path of the git config for repo_dir: .git/config in a normal clone, or
+    the shared config a linked worktree's ``.git`` file points at."""
+    dot_git = repo_dir / ".git"
+    if dot_git.is_dir():
+        return dot_git / "config"
+    if not dot_git.is_file():
+        return None
+    try:
+        first = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    if not first or not first[0].startswith("gitdir:"):
+        return None
+    gitdir = Path(first[0][len("gitdir:") :].strip())
+    if not gitdir.is_absolute():
+        gitdir = repo_dir / gitdir
+    common = gitdir
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel = commondir_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        common = Path(rel) if Path(rel).is_absolute() else gitdir / rel
+    return common / "config"
+
+
+def code_quality_opt_out(
+    repo_dir: Path,
+    repo: str,
+    *,
+    flag: bool = False,
+) -> str | None:
+    """Return what opts `repo` out of the code_quality rule, or None (strict).
+
+    ``--no-code-quality`` (``flag``) wins. Otherwise the opt-out is the
+    top-level ``code_quality: false`` in ``.repo-scaffold.yml`` at the root of
+    repo_dir, read only when a remote of repo_dir is exactly `repo`
+    (``local_dir_is_clone_of``), so a config in an unrelated or similarly
+    named clone can never switch the check off for another repo.
+    """
+    if flag:
+        return CODE_QUALITY_FLAG
+    if not local_dir_is_clone_of(repo_dir, repo):
+        return None
+    config_file = repo_dir / CONFIG_FILENAME
+    if not config_file.is_file():
+        return None
+    try:
+        text = config_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if _parse_yaml_config(text).code_quality:
+        return None
+    return CONFIG_FILENAME
 
 
 def resolve_languages_for_repo(
@@ -262,4 +386,6 @@ def prompt_config(
         raw = prompt_fn(f"  When {label} -> [{default_status}]: ").strip()
         workflows[key] = raw if raw else default_status
 
-    return ProjectConfig(statuses=statuses, workflows=workflows)
+    return ProjectConfig(
+        statuses=statuses, workflows=workflows, code_quality=current.code_quality
+    )
