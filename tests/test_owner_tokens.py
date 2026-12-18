@@ -49,7 +49,10 @@ def test_resolve_token_order() -> None:
     env = {"GITHUB_TOKEN_ENKITHOTH": "ek", "GITHUB_TOKEN": "generic"}
     assert github_api.resolve_token(env, owner="enkithoth") == "ek"
     assert github_api.resolve_token(env, owner="blairg23") == "generic"
-    assert github_api.resolve_token({**env, "GH_TOKEN": "explicit"}, owner="enkithoth") == "explicit"
+    assert (
+        github_api.resolve_token({**env, "GH_TOKEN": "explicit"}, owner="enkithoth")
+        == "explicit"
+    )
     assert github_api.resolve_token({"GH_TOKEN": "  "}, owner=None) is None
 
 
@@ -60,7 +63,9 @@ def test_owner_token_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert github_api.token_from_repo(tmp_path, owner="blairg23") == "bg"
 
 
-def test_env_gh_token_beats_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_env_gh_token_beats_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     (tmp_path / ".env").write_text("GH_TOKEN=from-dotenv\n", encoding="utf-8")
     monkeypatch.setenv("GH_TOKEN", "from-env")
     cli._seed_env_from_dotenv(tmp_path / ".env")
@@ -97,7 +102,18 @@ def test_issue_comment_uses_owner_token(
     monkeypatch.setattr("repo_scaffold.cli.issue_comment", fake_comment)
     monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", "ek")
     monkeypatch.setenv("GITHUB_TOKEN_BLAIRG23", "bg")
-    rc = main(["issue", "comment", "--repo", "enkithoth/agents", "--issue-number", "33", "--body", "hi"])
+    rc = main(
+        [
+            "issue",
+            "comment",
+            "--repo",
+            "enkithoth/agents",
+            "--issue-number",
+            "33",
+            "--body",
+            "hi",
+        ]
+    )
     assert rc == 0
     assert seen["token"] == "ek"
 
@@ -110,7 +126,18 @@ def test_missing_owner_token_stops_with_fix(
         "repo_scaffold.cli.issue_comment", lambda *a, **k: called.append(a)
     )
     monkeypatch.setenv("GITHUB_TOKEN_BLAIRG23", "bg")
-    rc = main(["issue", "comment", "--repo", "enkithoth/agents", "--issue-number", "33", "--body", "hi"])
+    rc = main(
+        [
+            "issue",
+            "comment",
+            "--repo",
+            "enkithoth/agents",
+            "--issue-number",
+            "33",
+            "--body",
+            "hi",
+        ]
+    )
     assert rc == 2
     assert called == []
     err = capsys.readouterr().err

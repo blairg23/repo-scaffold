@@ -102,8 +102,14 @@ def test_seed_env_from_dotenv_promotes_lowercase_repo_keys(
         encoding="utf-8",
     )
     for key in (
-        "GITHUB_ORG", "GITHUB_REPO", "GH_REPO", "GITHUB_REPOSITORY",
-        "GITHUB_PROJECT_TITLE", "github_org", "github_repo", "github_full_repo",
+        "GITHUB_ORG",
+        "GITHUB_REPO",
+        "GH_REPO",
+        "GITHUB_REPOSITORY",
+        "GITHUB_PROJECT_TITLE",
+        "github_org",
+        "github_repo",
+        "github_full_repo",
         "github_project_title",
     ):
         monkeypatch.delenv(key, raising=False)

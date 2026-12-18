@@ -208,7 +208,6 @@ def _seed_env_from_dotenv(path: Path) -> None:
         # Derived from generic keys, not set by the caller: an owner token wins.
         DOTENV_SEEDED_KEYS.add("GH_TOKEN")
 
-
     if not os.environ.get("GITHUB_ORG") and os.environ.get("github_org"):
         os.environ["GITHUB_ORG"] = os.environ["github_org"]
     if not os.environ.get("GITHUB_REPO") and os.environ.get("github_repo"):

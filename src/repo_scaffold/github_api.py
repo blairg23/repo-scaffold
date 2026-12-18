@@ -2363,11 +2363,13 @@ def token_from_repo(repo_dir: Path, owner: str | None = None) -> str | None:
     2. The owner's own token: ``GH_TOKEN_<OWNER>`` / ``GITHUB_TOKEN_<OWNER>``.
     3. Anything else in the environment or the repo/cwd ``.env`` files.
     """
-    real_env = {
-        k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS
-    }
+    real_env = {k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS}
     first = resolve_token(
-        {k: real_env[k] for k in ("GH_TOKEN", *owner_token_keys(owner)) if k in real_env},
+        {
+            k: real_env[k]
+            for k in ("GH_TOKEN", *owner_token_keys(owner))
+            if k in real_env
+        },
         owner=owner,
     )
     if first:
