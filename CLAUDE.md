@@ -175,6 +175,19 @@ type(scope): description (#issue-number)
 - Example: `feat(ruleset): add DRY sync command (#208)`
 - If you forgot the issue number: `poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N --title "type(scope): description (#N)"`
 
+### PR body check (`validate-pr`)
+
+`.github/workflows/validate-pr.yml` (the generator ships the same file) runs on
+`pull_request` (opened, edited, synchronize, reopened), not `pull_request_target`:
+GitHub blocks `pull_request_target` on public repositories by default, which left
+the required `validate-pr` check uncreated (startup_failure, #395). It needs no
+secrets and checks out no code. It looks for `## 🧾 Title` in the PR body; if it's
+missing it adds the `needs-format` label and posts the template notice once.
+On fork PRs the token is read-only, so the label and comment are best-effort
+(a warning in the log, the check still completes). Under `pull_request` a PR's
+own edits to this workflow run on that PR, so a passing `validate-pr` (or
+`check-sop`) is not proof on its own: the bot merge gate is `rook-approved`.
+
 ### Review comment SOP (all three steps, in order, non-negotiable)
 
 For every review thread on a PR you are working on, complete ALL of the following:
