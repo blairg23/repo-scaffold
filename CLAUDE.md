@@ -309,9 +309,12 @@ failed/stale after all four steps, refresh it manually:
 ```bash
 poetry run repo-scaffold pr rerun --repo OWNER/REPO --pr-number N --failed-only
 ```
-It re-runs only the newest run of each workflow on the PR's head commit, and with
-`--failed-only` only when that newest run failed; superseded and still-running runs
-are skipped and counted in one summary line.
+Without `--failed-only` it re-runs the newest run of each workflow on the PR's head
+commit. With `--failed-only` it re-runs the failed jobs of every check suite whose
+newest attempt failed, including older suites of the same workflow: GitHub counts
+each suite (one per pull_request/review/review-comment event) for required checks,
+so an old failed suite blocks the merge even when a newer run passed (#413).
+Skipped runs are counted in one summary line.
 
 ## Supported languages for init/apply ci
 `go`, `gin`, `python`, `react`

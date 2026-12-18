@@ -2126,19 +2126,35 @@ def _select_runs_to_rerun(
     """Pick which workflow runs on one commit to re-run.
 
     Every review reply, push or manual trigger starts another run of the same
-    workflow on the same head SHA, so the list usually holds superseded runs.
-    Only the newest run per workflow counts (highest run_number, then id). A run
-    that has not completed cannot be re-run yet. With ``failed_only`` the newest
-    run must also have failed. Returns ``(selected, skipped)``; each skipped run
-    carries a ``reason``.
+    workflow on the same head SHA, each in its own check suite.
+
+    With ``failed_only``, runs are grouped by check suite, because GitHub counts
+    every check suite on the head commit for required status checks: an older
+    failed suite still blocks the merge even when a newer run of the same
+    workflow passed (#413). Each suite whose newest attempt failed is re-run.
+
+    Without ``failed_only``, only the newest run per workflow is re-run (highest
+    run_number, then id); older runs are skipped as superseded.
+
+    A run that has not completed cannot be re-run yet. Returns
+    ``(selected, skipped)``; each skipped run carries a ``reason``.
     """
 
-    def rank(run: dict[str, Any]) -> tuple[int, int]:
-        return (run.get("run_number") or 0, run.get("id") or 0)
+    def rank(run: dict[str, Any]) -> tuple[int, int, int]:
+        return (
+            run.get("run_number") or 0,
+            run.get("run_attempt") or 0,
+            run.get("id") or 0,
+        )
+
+    def group_key(run: dict[str, Any]) -> object:
+        if failed_only:
+            return ("suite", run.get("check_suite_id") or run.get("id"))
+        return ("workflow", run.get("workflow_id") or run.get("name") or run.get("id"))
 
     newest: dict[object, int] = {}
     for index, run in enumerate(runs):
-        key = run.get("workflow_id") or run.get("name") or run.get("id")
+        key = group_key(run)
         best = newest.get(key)
         if best is None or rank(run) > rank(runs[best]):
             newest[key] = index
@@ -2168,10 +2184,12 @@ def pr_rerun(
     token: str,
     failed_only: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Re-run the newest run of each workflow on a PR's head commit.
+    """Re-run workflow runs on a PR's head commit.
 
-    With ``failed_only``, only workflows whose newest run failed are re-run, and
-    only their failed jobs. Superseded and still-running runs are never re-run.
+    Without ``failed_only``, the newest run of each workflow is re-run. With
+    ``failed_only``, every check suite whose newest attempt failed is re-run
+    (failed jobs only), since GitHub counts each suite for required checks.
+    Still-running runs are never re-run.
     """
     cp = rest("GET", f"/repos/{repo}/pulls/{pr_number}", token)
     if cp.returncode != 0:
