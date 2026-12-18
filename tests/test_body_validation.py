@@ -581,3 +581,15 @@ def test_unclosed_comment_hides_rest_like_github() -> None:
     text = "## A\n<!-- open\n## B\n"
     assert bv.template_headings(text) == ["A"]
     assert bv.template_headings("## A\n<!-- x --> \n## B\n") == ["A", "B"]
+
+
+def test_server_required_parser_linear_and_same_results() -> None:
+    import time
+
+    wf = 'required = ["## A", \'## B\', "## \\"C\\"", ""]'
+    assert bv.parse_server_required(wf) == ["## A", "## B", '## \\"C\\"']
+    assert bv.parse_server_required('required = ["## A"') == []
+    for bad in ('required = ["' + "\\" * 64_000, "required = [" + '"\\' * 32_000):
+        start = time.perf_counter()
+        bv.parse_server_required(bad)
+        assert time.perf_counter() - start < 0.5

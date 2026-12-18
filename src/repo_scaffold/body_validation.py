@@ -78,8 +78,8 @@ def _strip_comments(text: str) -> str:
 
 # [ \t] not \s: \s crosses newlines and made blank-line runs quadratic (#385).
 _CHECKBOX_RE = re.compile(r"^[ \t]*[-*+][ \t]+\[[ xX]\][ \t]+\S", re.MULTILINE)
-_REQUIRED_LIST_RE = re.compile(r"required\s*=\s*\[([^\]]*)\]")
-_QUOTED_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
+# Start of `required = [`; the list body is scanned without regex (#385).
+_REQUIRED_START_RE = re.compile(r"required\s*=\s*\[")
 
 
 class TemplateFetchError(RuntimeError):
@@ -173,17 +173,49 @@ def template_headings(template_text: str) -> list[str]:
     return [h for _, h in _heading_lines(text)]
 
 
+def _scan_quoted(text: str) -> list[str]:
+    """Return the contents of "..." / '...' strings in ``text``, in linear time.
+
+    Backslash escapes the next character. An unterminated string is dropped.
+    Replaces a regex that went quadratic on long backslash runs (Rook, #385).
+    """
+    found: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        q = text[i]
+        if q not in "\"'":
+            i += 1
+            continue
+        j = i + 1
+        buf: list[str] = []
+        closed = False
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                buf.append(text[j : j + 2])
+                j += 2
+                continue
+            if ch == q:
+                closed = True
+                break
+            buf.append(ch)
+            j += 1
+        if not closed:
+            break
+        found.append("".join(buf))
+        i = j + 1
+    return found
+
+
 def parse_server_required(workflow_text: str) -> list[str]:
     """Extract the literal headings a validate-*.yml Action requires."""
-    m = _REQUIRED_LIST_RE.search(workflow_text)
+    m = _REQUIRED_START_RE.search(workflow_text)
     if not m:
         return []
-    found: list[str] = []
-    for dq, sq in _QUOTED_RE.findall(m.group(1)):
-        value = dq if dq else sq
-        if value:
-            found.append(value)
-    return found
+    end = workflow_text.find("]", m.end())
+    if end == -1:
+        return []
+    return [v for v in _scan_quoted(workflow_text[m.end() : end]) if v]
 
 
 def _section_text(body_lines: list[str], start: int, heading_idx: list[int]) -> str:
