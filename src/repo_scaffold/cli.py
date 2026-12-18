@@ -209,6 +209,32 @@ def _seed_env_from_dotenv(path: Path) -> None:
         DOTENV_SEEDED_KEYS.add("GH_TOKEN")
 
 
+    if not os.environ.get("GITHUB_ORG") and os.environ.get("github_org"):
+        os.environ["GITHUB_ORG"] = os.environ["github_org"]
+    if not os.environ.get("GITHUB_REPO") and os.environ.get("github_repo"):
+        os.environ["GITHUB_REPO"] = os.environ["github_repo"]
+    if not os.environ.get("GH_REPO"):
+        if os.environ.get("GITHUB_REPOSITORY"):
+            os.environ["GH_REPO"] = os.environ["GITHUB_REPOSITORY"]
+        elif os.environ.get("github_full_repo"):
+            os.environ["GH_REPO"] = os.environ["github_full_repo"]
+
+    if not os.environ.get("GITHUB_PROJECT_TITLE") and os.environ.get(
+        "github_project_title"
+    ):
+        os.environ["GITHUB_PROJECT_TITLE"] = os.environ["github_project_title"]
+    if not os.environ.get("GITHUB_PROJECT_TITLE_TEMPLATE") and os.environ.get(
+        "github_project_title_template"
+    ):
+        os.environ["GITHUB_PROJECT_TITLE_TEMPLATE"] = os.environ[
+            "github_project_title_template"
+        ]
+    if not os.environ.get(BACKLOG_TICKETS_DIR_ENV) and os.environ.get(
+        "github_tickets_dir"
+    ):
+        os.environ[BACKLOG_TICKETS_DIR_ENV] = os.environ["github_tickets_dir"]
+
+
 _CURRENT_ARGV: list[str] = []
 
 
@@ -235,31 +261,6 @@ def _token_for_target_repo(target_repo: str) -> str | None:
         file=sys.stderr,
     )
     return None
-
-    if not os.environ.get("GITHUB_ORG") and os.environ.get("github_org"):
-        os.environ["GITHUB_ORG"] = os.environ["github_org"]
-    if not os.environ.get("GITHUB_REPO") and os.environ.get("github_repo"):
-        os.environ["GITHUB_REPO"] = os.environ["github_repo"]
-    if not os.environ.get("GH_REPO"):
-        if os.environ.get("GITHUB_REPOSITORY"):
-            os.environ["GH_REPO"] = os.environ["GITHUB_REPOSITORY"]
-        elif os.environ.get("github_full_repo"):
-            os.environ["GH_REPO"] = os.environ["github_full_repo"]
-
-    if not os.environ.get("GITHUB_PROJECT_TITLE") and os.environ.get(
-        "github_project_title"
-    ):
-        os.environ["GITHUB_PROJECT_TITLE"] = os.environ["github_project_title"]
-    if not os.environ.get("GITHUB_PROJECT_TITLE_TEMPLATE") and os.environ.get(
-        "github_project_title_template"
-    ):
-        os.environ["GITHUB_PROJECT_TITLE_TEMPLATE"] = os.environ[
-            "github_project_title_template"
-        ]
-    if not os.environ.get(BACKLOG_TICKETS_DIR_ENV) and os.environ.get(
-        "github_tickets_dir"
-    ):
-        os.environ[BACKLOG_TICKETS_DIR_ENV] = os.environ["github_tickets_dir"]
 
 
 def _normalize_owner_repo(raw: str, *, allow_host_prefix: bool) -> str | None:

@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unittest import mock
 
 import repo_scaffold.cli as cli_module
 from repo_scaffold.backlog_ops import BacklogApplySummary, IssueDetail
@@ -88,6 +89,35 @@ def test_seed_env_from_dotenv_promotes_project_token_when_gh_token_is_placeholde
     cli_module._seed_env_from_dotenv(env_file)
 
     assert cli_module.os.environ["GH_TOKEN"] == "ghp_project_real_token"
+
+
+def test_seed_env_from_dotenv_promotes_lowercase_repo_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS#409 review: the lowercase .env keys must still map to GITHUB_ORG/REPO and GH_REPO."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "github_org=acme\ngithub_repo=widgets\ngithub_full_repo=acme/widgets\n"
+        "github_project_title=Board\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "GITHUB_ORG", "GITHUB_REPO", "GH_REPO", "GITHUB_REPOSITORY",
+        "GITHUB_PROJECT_TITLE", "github_org", "github_repo", "github_full_repo",
+        "github_project_title",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("repo_scaffold.github_api.DOTENV_SEEDED_KEYS", set())
+
+    # _seed_env_from_dotenv writes os.environ directly; patch.dict undoes every key it adds.
+    with mock.patch.dict(cli_module.os.environ):
+        cli_module._seed_env_from_dotenv(env_file)
+        seeded = dict(cli_module.os.environ)
+
+    assert seeded["GITHUB_ORG"] == "acme"
+    assert seeded["GITHUB_REPO"] == "widgets"
+    assert seeded["GH_REPO"] == "acme/widgets"
+    assert seeded["GITHUB_PROJECT_TITLE"] == "Board"
 
 
 def test_init_defaults_name_and_languages(
