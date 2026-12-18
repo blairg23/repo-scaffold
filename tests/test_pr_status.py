@@ -44,7 +44,7 @@ class FakeRest:
 @pytest.fixture()
 def fake_rest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeRest:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _p: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _p, **_kw: "tok")
     fake = FakeRest()
     monkeypatch.setattr(github_api, "rest", fake)
     return fake

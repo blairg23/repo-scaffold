@@ -200,8 +200,12 @@ def _load_env_file(path: Path) -> dict[str, str]:
 
 
 def _seed_env_from_dotenv(path: Path) -> None:
+    from .github_api import DOTENV_SEEDED_KEYS
+
     for key, value in _load_env_file(path).items():
-        os.environ.setdefault(key, value)
+        if key not in os.environ:
+            os.environ[key] = value
+            DOTENV_SEEDED_KEYS.add(key)
 
     resolved_token = resolve_gh_token(os.environ)
     current_gh_token = os.environ.get("GH_TOKEN")
@@ -209,6 +213,8 @@ def _seed_env_from_dotenv(path: Path) -> None:
         not current_gh_token or is_placeholder_token(current_gh_token)
     ):
         os.environ["GH_TOKEN"] = resolved_token
+        # Derived from generic keys, not set by the caller: an owner token wins.
+        DOTENV_SEEDED_KEYS.add("GH_TOKEN")
 
     if not os.environ.get("GITHUB_ORG") and os.environ.get("github_org"):
         os.environ["GITHUB_ORG"] = os.environ["github_org"]
@@ -234,6 +240,41 @@ def _seed_env_from_dotenv(path: Path) -> None:
         "github_tickets_dir"
     ):
         os.environ[BACKLOG_TICKETS_DIR_ENV] = os.environ["github_tickets_dir"]
+
+
+_CURRENT_ARGV: list[str] = []
+
+
+def _token_for_target_repo(target_repo: str) -> str | None:
+    """Token for an ``owner/name`` command, or None after printing the fix (RS#365).
+
+    Fine-grained PATs are bound to one owner, so a missing token used to go out
+    as an empty Bearer header and come back as a bare ``401 Bad credentials``.
+    """
+    import shlex
+
+    from .github_api import owner_of, owner_token_keys
+
+    owner = owner_of(target_repo)
+    token = token_from_repo(Path.cwd(), owner=owner)
+    if token:
+        return token
+    keys = owner_token_keys(owner)
+    var = keys[1] if keys else "GITHUB_TOKEN_<OWNER>"
+    # Echo only the subcommand words, never flag values (a --body may hold
+    # private text, and stderr ends up in logs).
+    words = []
+    for arg in _CURRENT_ARGV:
+        if arg.startswith("-"):
+            break
+        words.append(arg)
+    print(
+        f"error: no GitHub token for owner {owner or target_repo}. "
+        f"Set {var} (or GH_TOKEN) in the environment, then rerun:\n"
+        f'  GH_TOKEN="${var}" rs {shlex.join(words)} ...',
+        file=sys.stderr,
+    )
+    return None
 
 
 def _normalize_owner_repo(raw: str, *, allow_host_prefix: bool) -> str | None:
@@ -2514,6 +2555,8 @@ def main(argv: list[str] | None = None) -> int:
     _seed_env_from_dotenv(Path.cwd() / ".env")
     parser = build_parser()
     ns = parser.parse_args(_normalize_argv(argv))
+    global _CURRENT_ARGV
+    _CURRENT_ARGV = list(argv) if argv is not None else sys.argv[1:]
     _seed_env_for_parsed_mode(ns)
 
     if ns.mode == "create":
@@ -4005,7 +4048,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.issue_command == "list":
             cp = issue_list(target_repo, token, state=ns.state, label=ns.label)
@@ -4245,7 +4290,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.pr_command == "list":
             cp = pr_list(target_repo, token)
@@ -4629,7 +4676,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.branch_command == "create":
             cp = branch_create(target_repo, ns.name, token, base=ns.base)
@@ -4669,7 +4718,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.label_command == "list":
             cp = label_list(target_repo, token)

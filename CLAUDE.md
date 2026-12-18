@@ -330,6 +330,8 @@ as `?`). `--json` output escapes non-ASCII and is unaffected. See README "Output
 ## GitHub auth
 Token lives in `.env` as `GH_TOKEN`. Commands pick it up automatically via `_seed_env_from_dotenv`.
 
+Owner-specific tokens (`GH_TOKEN_<OWNER>` / `GITHUB_TOKEN_<OWNER>`) and their precedence over a `.env` `GH_TOKEN` for `issue`/`pr`/`branch`/`label`: see AGENTS.md "Owner-specific tokens".
+
 A token is now the *only* accepted credential, including for `delete`. `delete` used to
 shell out to `gh repo delete` and so could ride on an authenticated `gh` credential store;
 it now calls the REST API directly, so remote deletion requires `GH_TOKEN`/`GITHUB_TOKEN`

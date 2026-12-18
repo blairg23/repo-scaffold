@@ -102,7 +102,7 @@ def test_auth_configure_survives_argv_normalisation(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real entry point, not just the parser, must route `auth` correctly."""
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
 
     assert main(["auth", "configure", "--path", str(repo)]) == 0
     assert (repo / ".git" / ".git-credentials").is_file()
@@ -111,7 +111,7 @@ def test_auth_configure_survives_argv_normalisation(
 def test_deprecated_workspace_alias_still_configures(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
 
     assert main(["workspace", "configure-auth", "--path", str(repo)]) == 0
     assert (repo / ".git" / ".git-credentials").is_file()
@@ -120,7 +120,7 @@ def test_deprecated_workspace_alias_still_configures(
 def test_deprecated_workspace_alias_warns(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
 
     with pytest.warns(DeprecationWarning, match="auth configure"):
         main(["workspace", "configure-auth", "--path", str(repo)])

@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unittest import mock
 
 import repo_scaffold.cli as cli_module
 from repo_scaffold.backlog_ops import BacklogApplySummary, IssueDetail
@@ -88,6 +89,41 @@ def test_seed_env_from_dotenv_promotes_project_token_when_gh_token_is_placeholde
     cli_module._seed_env_from_dotenv(env_file)
 
     assert cli_module.os.environ["GH_TOKEN"] == "ghp_project_real_token"
+
+
+def test_seed_env_from_dotenv_promotes_lowercase_repo_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS#409 review: the lowercase .env keys must still map to GITHUB_ORG/REPO and GH_REPO."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "github_org=acme\ngithub_repo=widgets\ngithub_full_repo=acme/widgets\n"
+        "github_project_title=Board\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "GITHUB_ORG",
+        "GITHUB_REPO",
+        "GH_REPO",
+        "GITHUB_REPOSITORY",
+        "GITHUB_PROJECT_TITLE",
+        "github_org",
+        "github_repo",
+        "github_full_repo",
+        "github_project_title",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("repo_scaffold.github_api.DOTENV_SEEDED_KEYS", set())
+
+    # _seed_env_from_dotenv writes os.environ directly; patch.dict undoes every key it adds.
+    with mock.patch.dict(cli_module.os.environ):
+        cli_module._seed_env_from_dotenv(env_file)
+        seeded = dict(cli_module.os.environ)
+
+    assert seeded["GITHUB_ORG"] == "acme"
+    assert seeded["GITHUB_REPO"] == "widgets"
+    assert seeded["GH_REPO"] == "acme/widgets"
+    assert seeded["GITHUB_PROJECT_TITLE"] == "Board"
 
 
 def test_init_defaults_name_and_languages(
@@ -2069,7 +2105,7 @@ def test_issue_list(
             args=[], returncode=0, stdout=json.dumps(issues), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "list", "--repo", "acme/repo"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -2090,7 +2126,7 @@ def test_issue_create(
             }
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "create", "--repo", "acme/repo", "--title", "New bug"])
     assert rc == 0
     assert "#10" in capsys.readouterr().out
@@ -2108,7 +2144,7 @@ def test_issue_close(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "close", "--repo", "acme/repo", "--issue-number", "5"])
     assert rc == 0
     assert "closed" in capsys.readouterr().out
@@ -2124,7 +2160,7 @@ def test_issue_comment(
             {"html_url": "https://github.com/acme/repo/issues/5#comment-1"}
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2153,7 +2189,7 @@ def test_issue_label(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         ["issue", "label", "--repo", "acme/repo", "--issue-number", "5", "--add", "bug"]
     )
@@ -2173,7 +2209,7 @@ def test_issue_assign(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2206,7 +2242,7 @@ def test_issue_delete(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "delete", "--repo", "acme/repo", "--issue-number", "7"])
     assert rc == 0
     assert "deleted" in capsys.readouterr().out
@@ -2224,7 +2260,7 @@ def test_issue_delete_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="Not found"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "delete", "--repo", "acme/repo", "--issue-number", "99"])
     assert rc == 1
 
@@ -2250,7 +2286,7 @@ def test_issue_add_sub_issue(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2279,7 +2315,7 @@ def test_issue_add_sub_issue_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="Could not resolve node ID"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2321,7 +2357,7 @@ def test_issue_sync_hierarchy_dry_run(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "sync-hierarchy", "--repo", "acme/repo"])
     out = capsys.readouterr().out
     assert rc == 0
@@ -2341,7 +2377,7 @@ def test_issue_sync_hierarchy_apply_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="boom"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "sync-hierarchy", "--repo", "acme/repo", "--apply"])
     assert rc == 1
 
@@ -2375,7 +2411,7 @@ def test_pr_list_human_readable(
             args=[], returncode=0, stdout=json.dumps(fake_prs), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "list", "--repo", "acme/repo"])
     assert rc == 0
@@ -2408,7 +2444,7 @@ def test_pr_view_human_readable(
             args=[], returncode=0, stdout=json.dumps(fake_pr), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "view", "--repo", "acme/repo", "--pr-number", "5"])
     assert rc == 0
@@ -2437,7 +2473,7 @@ def test_pr_comment_posts_and_prints_url(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         ["pr", "comment", "--repo", "acme/repo", "--pr-number", "5", "--body", "LGTM"]
@@ -2464,7 +2500,7 @@ def test_pr_react_posts_reaction(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -2501,7 +2537,7 @@ def test_pr_react_error_returns_nonzero(
             stderr="Unprocessable Entity",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -2537,7 +2573,7 @@ def test_pr_resolve_thread(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         ["pr", "resolve-thread", "--repo", "acme/repo", "--thread-id", "PRRT_abc"]
@@ -2570,7 +2606,7 @@ def test_pr_create(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -3345,7 +3381,7 @@ def test_repo_archive_with_yes_flag_skips_prompt(
 ) -> None:
     import subprocess
 
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.cli.repo_archive",
         lambda repo, token: subprocess.CompletedProcess(
@@ -3938,7 +3974,7 @@ def test_pr_check_sop_all_compliant(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "42"])
     assert rc == 0
@@ -3973,7 +4009,7 @@ def test_pr_check_sop_non_compliant_exits_nonzero(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "7"])
     assert rc != 0
@@ -3998,7 +4034,7 @@ def test_pr_check_sop_no_threads(
             args=[], returncode=0, stdout=json.dumps([]), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "1"])
     assert rc == 0
@@ -4020,7 +4056,7 @@ def test_pr_check_sop_api_error(
             args=[], returncode=1, stdout="", stderr="GraphQL error"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "9"])
     assert rc != 0
@@ -4052,7 +4088,7 @@ def test_pr_check_sop_json_output(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "3", "--json"])
     assert rc == 0
@@ -4087,7 +4123,7 @@ def test_pr_check_sop_json_output_non_compliant_exits_nonzero(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "4", "--json"])
     assert rc == 1
@@ -4115,7 +4151,7 @@ def test_docker_build_base_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_build_base",
         lambda: _docker_ok("Built repo-scaffold-workspace:latest"),
@@ -4132,7 +4168,7 @@ def test_docker_build_base_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_build_base",
         lambda: _docker_err("No Dockerfile found"),
@@ -4149,7 +4185,7 @@ def test_docker_spin_up_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_up",
         lambda repo, branch, token, env_path=None: _docker_ok(
@@ -4168,7 +4204,7 @@ def test_docker_spin_up_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_up",
         lambda repo, branch, token, env_path=None: _docker_err("already exists"),
@@ -4185,7 +4221,7 @@ def test_docker_spin_down_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_down",
         lambda repo, branch: _docker_ok("Removed container: owner-main"),
@@ -4202,7 +4238,7 @@ def test_docker_spin_down_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_down",
         lambda repo, branch: _docker_err("Container not found"),
@@ -4219,7 +4255,7 @@ def test_docker_list_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_list",
         lambda repo=None: _docker_ok("running  myrepo-main"),
@@ -4236,7 +4272,7 @@ def test_docker_list_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_list",
         lambda repo=None: _docker_err("Failed to list containers"),
