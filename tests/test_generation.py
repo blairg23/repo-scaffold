@@ -874,3 +874,18 @@ def test_unknown_kind_is_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Unknown kind"):
         build_scaffold_files(cfg)
+
+
+def test_validate_pr_template_uses_pull_request_not_target() -> None:
+    """GitHub blocks pull_request_target on public repos by default; a generated
+    validate-pr.yml on that trigger never starts, so the required check is
+    never created (startup_failure)."""
+    from repo_scaffold.generator import _render_validate_pr_workflow
+
+    text = _render_validate_pr_workflow()
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    on_block = lines[lines.index("on:") + 1 : lines.index("jobs:")]
+    assert "  pull_request:" in on_block
+    assert not any("pull_request_target" in ln for ln in on_block)
+    assert "    types: [opened, edited, synchronize, reopened]" in on_block
+    assert "  validate-pr:" in lines
