@@ -262,6 +262,15 @@ The `rook` gate profile makes merges wait for Rook's GitHub App (`rook-meowy-rev
 - required status checks `check-sop` and `validate-pr` pinned to `integration_id: 15368` (the `github-actions` App), so a commit status posted with a personal token cannot satisfy them. This applies to every gate command (`apply rules --gate`, `apply gate`, `check rules --gate`, `check gate`); a missing pin or a pin to another App is drift. Without `--gate` they stay unpinned
 - every language CI required check (`python (lint)`, `python (type)`, `python (coverage)`, `go`, `react`) pinned to `integration_id: 15368` too (#400), in the default-branch payload and in the merge-gate payload whenever it requires one (the `rook` merge gate requires none today). `check gate` and `check rules --gate` report an unpinned language check, or one pinned to another App, as drift. Without `--gate` the payload is byte-identical to before (`tests/fixtures/no_gate_ruleset_payloads.json`)
 - `bypass_actors: []`: nobody can bypass the gate. It is sent on every create and update, so an update also removes actors added by hand
+- a repo's own required checks (#381): a repo that does not run RepoScaffold's CI (no `check-sop`, `validate-pr` or language jobs) lists its own checks in a top-level `gate:` section of its `.repo-scaffold.yml`. Under `--gate`, that list replaces `check-sop`, `validate-pr` and the language CI checks in every gate command (`apply rules`, `apply gate`, `check rules`, `check gate`). Each check is pinned to GitHub Actions (15368), or to another App with `name@<integration_id>`. The profile's own `rook-approved@5973496` always stays and may not be listed. `code_scanning: false` leaves the CodeQL `code_scanning` rule out and skips code scanning default setup (printed as a `SKIP` line); a missing rule is then not drift. The section is read only from a clone whose remote is exactly `OWNER/REPO`, like `code_quality: false`. An empty list, a duplicate or a non-numeric pin is an error, never a silent fallback. Without `--gate`, `apply rules` and `check rules` refuse a repo with a `gate:` section (exit 1), because the built-in checks would block every merge there:
+
+```yaml
+gate:
+  required_checks:
+    - scripts
+    - linked-ticket@15368
+  code_scanning: false
+```
 
 ```bash
 # Preview the default-branch ruleset with the gate profile (no writes)

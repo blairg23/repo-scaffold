@@ -41,10 +41,12 @@ from .create_ops import (
     check_repository_settings,
     check_repository_templates,
     create_repository,
+    GateProfile,
     resolve_gate_profile,
     sync_repository_configs,
     sync_repository_ruleset,
     sync_repository_templates,
+    with_repo_gate_settings,
 )
 from .delete_ops import DeleteSummary, delete_repositories
 from .discover_ops import (
@@ -111,7 +113,13 @@ from .github_api import (
     token_from_repo,
 )
 from .overwrite_policy import ApplySummary, OverwritePolicy, apply_files
-from .project_config import code_quality_opt_out, resolve_languages_for_repo
+from .project_config import (
+    CONFIG_FILENAME,
+    GATE_KEY,
+    code_quality_opt_out,
+    repo_gate_settings,
+    resolve_languages_for_repo,
+)
 from .project_ops import (
     ProjectItemsSummary,
     ProjectListSummary,
@@ -324,6 +332,32 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
         return 1
     print(cp.stdout.strip())
     return 0
+
+
+def _gate_for_repo(
+    gate: GateProfile | None, repo_dir: Path, repo: str
+) -> GateProfile | None:
+    """``gate`` plus the repo's own ``gate:`` section of .repo-scaffold.yml.
+
+    The section (required checks, code_scanning opt-out) is read only from a
+    verified clone of ``repo``. It needs a gate profile: without --gate the
+    built-in checks (check-sop, validate-pr) would be required on a repo
+    that does not run them, so this refuses instead (#381).
+    """
+    settings = repo_gate_settings(repo_dir, repo)
+    if settings is None:
+        return gate
+    if gate is None:
+        raise RuntimeError(
+            f"{repo}: {CONFIG_FILENAME} has a '{GATE_KEY}:' section (its own "
+            "required checks), which only applies with --gate <profile>. Run "
+            "again with --gate (e.g. --gate rook)."
+        )
+    return with_repo_gate_settings(
+        gate,
+        required_checks=settings.required_checks,
+        code_scanning=settings.code_scanning,
+    )
 
 
 def _code_quality_kwargs(
@@ -2963,6 +2997,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             gate_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
             assert gate_profile is not None
+            gate_profile = _gate_for_repo(gate_profile, Path.cwd(), str(ns.repo))
+            assert gate_profile is not None
             gate_result = apply_gate_ruleset(
                 repo_dir=Path.cwd(),
                 repo=ns.repo,
@@ -2998,8 +3034,11 @@ def main(argv: list[str] | None = None) -> int:
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
         failures = 0
         for target_repo, repo_dir in targets:
-            gate_kwargs: dict[str, Any] = {"gate": rules_gate} if rules_gate else {}
             try:
+                target_gate = _gate_for_repo(rules_gate, repo_dir, target_repo)
+                gate_kwargs: dict[str, Any] = (
+                    {"gate": target_gate} if target_gate else {}
+                )
                 apply_repository_settings(
                     repo_dir=repo_dir,
                     repo=target_repo,
@@ -3035,6 +3074,8 @@ def main(argv: list[str] | None = None) -> int:
     if ns.mode == "check" and ns.check_command == "gate":
         try:
             check_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert check_profile is not None
+            check_profile = _gate_for_repo(check_profile, Path.cwd(), str(ns.repo))
             assert check_profile is not None
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
@@ -3095,10 +3136,11 @@ def main(argv: list[str] | None = None) -> int:
         total_failed = 0
         total_unverified = 0
         for target_repo, repo_dir in targets:
-            check_gate_kwargs: dict[str, Any] = (
-                {"gate": check_gate} if check_gate else {}
-            )
             try:
+                target_check_gate = _gate_for_repo(check_gate, repo_dir, target_repo)
+                check_gate_kwargs: dict[str, Any] = (
+                    {"gate": target_check_gate} if target_check_gate else {}
+                )
                 check_summary: SettingsCheckSummary = check_repository_settings(
                     repo_dir=repo_dir,
                     repo=target_repo,

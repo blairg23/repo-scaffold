@@ -12,6 +12,15 @@ CONFIG_FILENAME = ".repo-scaffold.yml"
 # ruleset rule, so check does not count its absence as drift (#403).
 CODE_QUALITY_KEY = "code_quality"
 CODE_QUALITY_FLAG = "--no-code-quality"
+# Top-level section for a repo's own merge-gate settings (#381):
+#   gate:
+#     required_checks:
+#       - scripts            # pinned to GitHub Actions (15368)
+#       - linked-ticket@15368
+#     code_scanning: false   # repo runs no CodeQL; leave the rule out
+GATE_KEY = "gate"
+GATE_REQUIRED_CHECKS_KEY = "required_checks"
+GATE_CODE_SCANNING_KEY = "code_scanning"
 _FALSE_VALUES = {"false", "no", "off"}
 
 DEFAULT_STATUS_OPTIONS: list[dict[str, str]] = [
@@ -56,6 +65,11 @@ class ProjectConfig:
     languages: list[str] = field(default_factory=list)
     # False = the repo opts out of the code_quality ruleset rule (#403).
     code_quality: bool = True
+    # Raw ``gate.required_checks`` entries ("name" or "name@integration_id"),
+    # None when the key is absent. Validated by repo_gate_settings() (#381).
+    gate_required_checks: list[str] | None = None
+    # False = the repo opts out of the code_scanning (CodeQL) rule (#381).
+    gate_code_scanning: bool = True
 
 
 def default_config() -> ProjectConfig:
@@ -108,6 +122,14 @@ def save_config(config: ProjectConfig, path: Path) -> None:
             lines.append(f"    - {lang}")
     if not config.code_quality:
         lines.append(f"{CODE_QUALITY_KEY}: false")
+    if config.gate_required_checks is not None or not config.gate_code_scanning:
+        lines.append(f"{GATE_KEY}:")
+        if config.gate_required_checks is not None:
+            lines.append(f"  {GATE_REQUIRED_CHECKS_KEY}:")
+            for check in config.gate_required_checks:
+                lines.append(f"    - {check}")
+        if not config.gate_code_scanning:
+            lines.append(f"  {GATE_CODE_SCANNING_KEY}: false")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -124,6 +146,8 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
     workflows: dict[str, str] = {}
     languages: list[str] = []
     code_quality = True
+    gate_required_checks: list[str] | None = None
+    gate_code_scanning = True
     section: str | None = None
     current: dict[str, str] = {}
 
@@ -139,7 +163,29 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
             key, sep, value = stripped.partition(":")
             if sep and key.strip() == CODE_QUALITY_KEY:
                 code_quality = _parse_code_quality_value(value)
-            section = None
+            section = GATE_KEY if sep and key.strip() == GATE_KEY else None
+            continue
+
+        if section in (GATE_KEY, GATE_REQUIRED_CHECKS_KEY):
+            if indent == 2:
+                key, _, value = stripped.partition(":")
+                key = key.strip()
+                if key == GATE_REQUIRED_CHECKS_KEY:
+                    gate_required_checks = []
+                    section = GATE_REQUIRED_CHECKS_KEY
+                else:
+                    section = GATE_KEY
+                    if key == GATE_CODE_SCANNING_KEY:
+                        gate_code_scanning = _parse_code_quality_value(value)
+            elif (
+                section == GATE_REQUIRED_CHECKS_KEY
+                and indent == 4
+                and stripped.startswith("- ")
+                and gate_required_checks is not None
+            ):
+                gate_required_checks.append(
+                    _strip_quotes(stripped[2:].split(" #", 1)[0])
+                )
             continue
 
         if indent == 2:
@@ -191,6 +237,8 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
         ),
         languages=languages if languages else defaults.languages,
         code_quality=code_quality,
+        gate_required_checks=gate_required_checks,
+        gate_code_scanning=gate_code_scanning,
     )
 
 
@@ -326,6 +374,83 @@ def code_quality_opt_out(
     if _parse_yaml_config(text).code_quality:
         return None
     return CONFIG_FILENAME
+
+
+@dataclass(frozen=True)
+class RepoGateSettings:
+    """A repo's own merge-gate settings from .repo-scaffold.yml (#381)."""
+
+    # (context, integration_id or None for the default App) pairs. Empty when
+    # the repo keeps the built-in required checks.
+    required_checks: tuple[tuple[str, int | None], ...]
+    code_scanning: bool
+
+
+def _parse_gate_check(raw: str) -> tuple[str, int | None]:
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1]
+    name, sep, pin = raw.rpartition("@")
+    if not sep:
+        name, pin_id = raw.strip(), None
+    else:
+        name = name.strip()
+        if not pin.strip().isdigit():
+            raise RuntimeError(
+                f"{CONFIG_FILENAME}: {GATE_KEY}.{GATE_REQUIRED_CHECKS_KEY} entry "
+                f"{raw!r}: the part after '@' must be a numeric App integration_id."
+            )
+        pin_id = int(pin.strip())
+    if not name:
+        raise RuntimeError(
+            f"{CONFIG_FILENAME}: {GATE_KEY}.{GATE_REQUIRED_CHECKS_KEY} has an "
+            "empty check name."
+        )
+    return name, pin_id
+
+
+def repo_gate_settings(repo_dir: Path, repo: str) -> RepoGateSettings | None:
+    """The ``gate:`` section of `repo`'s own .repo-scaffold.yml, or None.
+
+    Read only from the root of a verified clone of `repo`
+    (``local_dir_is_clone_of``), like the code_quality opt-out, so another
+    repo's config can never change this repo's gate. A ``required_checks``
+    key with no entries, or a bad entry, is an error: it never silently
+    falls back to the built-in checks.
+    """
+    if not local_dir_is_clone_of(repo_dir, repo):
+        return None
+    config_file = repo_dir / CONFIG_FILENAME
+    if not config_file.is_file():
+        return None
+    try:
+        text = config_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    config = _parse_yaml_config(text)
+    if config.gate_required_checks is None and config.gate_code_scanning:
+        return None
+    checks: list[tuple[str, int | None]] = []
+    if config.gate_required_checks is not None:
+        if not config.gate_required_checks:
+            raise RuntimeError(
+                f"{CONFIG_FILENAME}: {GATE_KEY}.{GATE_REQUIRED_CHECKS_KEY} is "
+                "empty. List the checks every PR must pass, or remove the key "
+                "to keep the built-in ones."
+            )
+        seen: set[str] = set()
+        for raw in config.gate_required_checks:
+            name, pin = _parse_gate_check(raw)
+            if name in seen:
+                raise RuntimeError(
+                    f"{CONFIG_FILENAME}: {GATE_KEY}.{GATE_REQUIRED_CHECKS_KEY} "
+                    f"lists {name!r} twice."
+                )
+            seen.add(name)
+            checks.append((name, pin))
+    return RepoGateSettings(
+        required_checks=tuple(checks), code_scanning=config.gate_code_scanning
+    )
 
 
 def resolve_languages_for_repo(
