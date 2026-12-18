@@ -59,6 +59,7 @@ def _run(*extra: str) -> int:
             REPO,
             "--context",
             "rook-approved",
+            "--allow-gate-context",
             *extra,
         ]
     )
@@ -343,3 +344,75 @@ def test_cli_success_with_unexpected_body_still_exits_0(
     fake_rest.responses[("POST", f"/repos/{REPO}/statuses/{SHA}")] = _cp("not json")
     assert _run("--sha", SHA, "--state", "error") == 0
     assert "(id ?, by ?)" in capsys.readouterr().out
+
+
+# --- gate context guard (Rook re-review on #391) ---------------------------
+
+
+def _run_ctx(context: str, *extra: str) -> int:
+    return main(
+        [
+            "pr",
+            "status",
+            "--repo",
+            REPO,
+            "--sha",
+            SHA,
+            "--state",
+            "success",
+            "--context",
+            context,
+            *extra,
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "context", ["rook-approved", "Rook-Approved", " rook-approved"]
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_refuses_gate_context_without_flag(
+    fake_rest: FakeRest,
+    capsys: pytest.CaptureFixture[str],
+    context: str,
+    dry_run: bool,
+) -> None:
+    rc = _run_ctx(context, *(["--dry-run"] if dry_run else []))
+    assert rc == 2
+    assert fake_rest.calls == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "is the merge gate's required check" in captured.err
+    assert "personal token is only for the gate test" in captured.err
+    assert "--allow-gate-context" in captured.err
+
+
+def test_cli_allows_gate_context_with_flag(
+    fake_rest: FakeRest, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = _run_ctx("rook-approved", "--allow-gate-context")
+    assert rc == 0
+    assert fake_rest.calls == [
+        (
+            "POST",
+            f"/repos/{REPO}/statuses/{SHA}",
+            {"state": "success", "context": "rook-approved"},
+        )
+    ]
+    assert "Status posted: rook-approved=success" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("context", ["ci/build", "check-sop", "rook-approved-test"])
+def test_cli_other_contexts_need_no_flag(
+    fake_rest: FakeRest, capsys: pytest.CaptureFixture[str], context: str
+) -> None:
+    rc = _run_ctx(context)
+    assert rc == 0
+    assert [c[2] for c in fake_rest.calls] == [{"state": "success", "context": context}]
+    assert "merge gate" not in capsys.readouterr().err
+
+
+def test_gate_status_contexts_come_from_gate_profiles() -> None:
+    from repo_scaffold.create_ops import GATE_STATUS_CONTEXTS
+
+    assert GATE_STATUS_CONTEXTS == frozenset({"rook-approved"})

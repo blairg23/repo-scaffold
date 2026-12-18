@@ -20,6 +20,7 @@ from .backlog_ops import (
     resolve_project_target_for_auth_check,
 )
 from .create_ops import GATE_PROFILES as GATE_PROFILE_NAMES
+from .create_ops import GATE_STATUS_CONTEXTS
 from .create_ops import (
     ConfigsCheckSummary,
     ConfigsSyncResult,
@@ -565,6 +566,21 @@ def _pr_status(ns: argparse.Namespace, repo: str, token: str) -> int:
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    gate_context = str(payload["context"])
+    if (
+        gate_context.strip().casefold() in {c.casefold() for c in GATE_STATUS_CONTEXTS}
+        and not ns.allow_gate_context
+    ):
+        print(
+            f"error: --context {gate_context!r} is the merge gate's required check. "
+            "A status posted with a personal token is only for the gate test "
+            "(#383/#384: proving it does NOT satisfy the App-pinned check); it is "
+            "never a real approval. Pass --allow-gate-context if that is what you "
+            "are doing.",
+            file=sys.stderr,
+        )
         return 2
 
     sha = ns.sha.strip()
@@ -1962,6 +1978,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="dry_run",
         help="Print the exact request and send nothing",
+    )
+    pr_status_cmd.add_argument(
+        "--allow-gate-context",
+        action="store_true",
+        dest="allow_gate_context",
+        help=(
+            "Allow a gate context such as rook-approved (refused by default: it is "
+            "the merge gate; a personal-token status is only for the gate test)"
+        ),
     )
 
     branch_cmd = subparsers.add_parser("branch", help="Manage GitHub branches")

@@ -254,7 +254,7 @@ poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TI
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
-poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run]  # commit status; never satisfies an App-pinned check such as rook-approved
+poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
 ```
 

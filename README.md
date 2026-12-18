@@ -344,10 +344,10 @@ poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
-poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run]
+poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]
 ```
 
-`pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked.
+`pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked. Because `rook-approved` is the merge gate's own context, `pr status` refuses it (exit 2, nothing sent, dry-run included) unless you pass `--allow-gate-context`; a status posted with a personal token is only for that gate test, never a real approval. Other contexts need no flag.
 
 ---
 

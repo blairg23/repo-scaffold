@@ -92,6 +92,12 @@ GATE_PROFILES: dict[str, GateProfile] = {
     ),
 }
 
+# Contexts a gate profile pins to an App. `rs pr status` refuses to post these
+# without --allow-gate-context: they are the merge gate itself.
+GATE_STATUS_CONTEXTS: frozenset[str] = frozenset(
+    context for profile in GATE_PROFILES.values() for context, _ in profile.app_checks
+)
+
 
 def resolve_gate_profile(
     name: str | None, *, approvals: int | None = None
