@@ -2289,6 +2289,267 @@ def _enable_optional_endpoint_feature(
     warn(f"Warning: could not enable {feature_name.lower()}: {feature_err}")
 
 
+_CODE_SCANNING_DEFAULT_SETUP = "code scanning default setup"
+_CODEQL_ANALYZE_ACTION = "github/codeql-action/analyze"
+_WORKFLOWS_DIR = ".github/workflows"
+
+
+@dataclass(frozen=True)
+class CodeScanningDefaultSetupPlan:
+    """What applying CodeQL default setup would do (#406).
+
+    ``payload`` is the PATCH body, or ``None`` when the step is skipped (see
+    ``skip_reason``). ``warnings`` explains a read that failed; a failed read
+    always means a skip, never a PATCH (fail closed, Rook on #407).
+    """
+
+    payload: dict[str, object] | None
+    skip_reason: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+# CodeQL's `actions` language scans the workflows themselves (workflow
+# injection, unsafe pull_request_target use). Added whenever the repo has a
+# workflow file (Rook, 2026-12-18, #406).
+_CODEQL_ACTIONS_LANGUAGE = "actions"
+
+
+def _detected_codeql_languages(
+    languages: list[str] | None, *, has_workflows: bool = False
+) -> list[str]:
+    detected = {
+        _LANG_CODEQL_MAP[lang] for lang in (languages or []) if lang in _LANG_CODEQL_MAP
+    }
+    if has_workflows:
+        detected.add(_CODEQL_ACTIONS_LANGUAGE)
+    return sorted(detected)
+
+
+def _standard_default_setup_payload(
+    codeql_languages: list[str],
+) -> dict[str, object]:
+    payload: dict[str, object] = {"state": "configured"}
+    if codeql_languages:
+        payload["languages"] = codeql_languages
+        payload["query_suite"] = "extended"
+    return payload
+
+
+def _workflow_uses_codeql_analyze(text: str) -> bool:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        code = stripped.split(" #", 1)[0]
+        if _CODEQL_ANALYZE_ACTION in code and "uses:" in code:
+            return True
+    return False
+
+
+def _safe_read(
+    *, repo_dir: Path, env: dict[str, str], endpoint: str
+) -> subprocess.CompletedProcess[str]:
+    """GET ``endpoint``; a network exception becomes a failed result."""
+    try:
+        return _api(repo_dir=repo_dir, env=env, method="GET", endpoint=endpoint)
+    except (OSError, ValueError) as exc:
+        return subprocess.CompletedProcess(
+            args=["api"], returncode=1, stdout="", stderr=f"network error: {exc}"
+        )
+
+
+@dataclass(frozen=True)
+class _WorkflowScan:
+    """Result of reading ``.github/workflows`` on the default branch.
+
+    ``error`` is set when any part of the scan could not be read; the scan
+    then proves nothing and the caller must not change default setup.
+    """
+
+    codeql_workflows: list[str]
+    has_workflows: bool
+    error: str | None = None
+
+
+def _find_codeql_workflows(
+    *, repo_dir: Path, env: dict[str, str], repo: str
+) -> _WorkflowScan:
+    """Scan the default branch's workflows through the contents API.
+
+    A missing ``.github/workflows`` directory (404) means no workflows. Any
+    other failure (listing or a single file unreadable, bad JSON, network
+    error) sets ``error``: an unread file could be a CodeQL workflow.
+    """
+    cp = _safe_read(
+        repo_dir=repo_dir, env=env, endpoint=f"/repos/{repo}/contents/{_WORKFLOWS_DIR}"
+    )
+    if cp.returncode == 404:
+        return _WorkflowScan([], has_workflows=False)
+    if cp.returncode != 0:
+        return _WorkflowScan(
+            [],
+            has_workflows=True,
+            error=_read_failure_reason(cp, fallback="workflow listing failed"),
+        )
+    try:
+        entries = json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        entries = None
+    if not isinstance(entries, list):
+        return _WorkflowScan(
+            [], has_workflows=True, error="unexpected workflow listing response"
+        )
+
+    found: list[str] = []
+    has_workflows = False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        name = str(entry.get("name") or "")
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        has_workflows = True
+        path = str(entry.get("path") or f"{_WORKFLOWS_DIR}/{name}")
+        file_cp = _safe_read(
+            repo_dir=repo_dir, env=env, endpoint=f"/repos/{repo}/contents/{quote(path)}"
+        )
+        if file_cp.returncode != 0:
+            return _WorkflowScan(
+                found,
+                has_workflows=True,
+                error=f"{path}: "
+                + _read_failure_reason(file_cp, fallback="workflow read failed"),
+            )
+        try:
+            meta = json.loads(file_cp.stdout)
+            raw = meta.get("content", "") if isinstance(meta, dict) else ""
+            text = base64.b64decode(str(raw)).decode("utf-8", errors="replace")
+        except (json.JSONDecodeError, ValueError):
+            return _WorkflowScan(
+                found,
+                has_workflows=True,
+                error=f"{path}: unexpected workflow content response",
+            )
+        if _workflow_uses_codeql_analyze(text):
+            found.append(path)
+    return _WorkflowScan(found, has_workflows=has_workflows)
+
+
+def _unreadable_plan(what: str, reason: str, skip: str) -> CodeScanningDefaultSetupPlan:
+    return CodeScanningDefaultSetupPlan(
+        payload=None,
+        skip_reason=skip,
+        warnings=(
+            f"{_CODE_SCANNING_DEFAULT_SETUP}: could not read {what} ({reason}); "
+            "not changing it",
+        ),
+    )
+
+
+def _plan_code_scanning_default_setup(
+    *,
+    repo_dir: Path,
+    env: dict[str, str],
+    repo: str,
+    languages: list[str] | None = None,
+) -> CodeScanningDefaultSetupPlan:
+    """Decide the default-setup PATCH without shrinking what is there (#406).
+
+    Fails closed (Rook on #407): if the workflows or the current setup can't
+    be read, nothing is changed (WARN + SKIP), because the unread part could
+    hide a CodeQL workflow, a language or a query suite we would overwrite.
+
+    - A repo with its own CodeQL workflow (advanced setup) is skipped.
+    - ``actions`` joins the detected languages when the repo has a
+      ``.github/workflows/*.yml``/``*.yaml``.
+    - An already-configured setup keeps every language it has and its
+      query suite; detected languages are added. Nothing new means skip.
+    - Not configured: the standard payload.
+    """
+    scan = _find_codeql_workflows(repo_dir=repo_dir, env=env, repo=repo)
+    if scan.error is not None:
+        return _unreadable_plan(
+            "CodeQL workflows", scan.error, "CodeQL workflows unreadable"
+        )
+    if scan.codeql_workflows:
+        return CodeScanningDefaultSetupPlan(
+            payload=None,
+            skip_reason=(
+                f"advanced setup workflow present "
+                f"({', '.join(scan.codeql_workflows)} uses "
+                f"{_CODEQL_ANALYZE_ACTION}); default setup would conflict"
+            ),
+        )
+    detected = _detected_codeql_languages(languages, has_workflows=scan.has_workflows)
+
+    unreadable = "current setup unreadable"
+    cp = _safe_read(
+        repo_dir=repo_dir,
+        env=env,
+        endpoint=f"/repos/{repo}/code-scanning/default-setup",
+    )
+    if cp.returncode != 0:
+        reason = _read_failure_reason(cp, fallback="default setup read failed")
+        return _unreadable_plan("current setup", reason, unreadable)
+    try:
+        current = json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        current = None
+    if not isinstance(current, dict) or not isinstance(current.get("state"), str):
+        return _unreadable_plan("current setup", "unexpected response", unreadable)
+
+    if current.get("state") != "configured":
+        return CodeScanningDefaultSetupPlan(
+            payload=_standard_default_setup_payload(detected)
+        )
+
+    raw_existing = current.get("languages")
+    # A configured setup always lists its languages; without a readable list
+    # we can't tell what a PATCH would drop.
+    if not (
+        isinstance(raw_existing, list)
+        and all(isinstance(lang, str) for lang in raw_existing)
+    ):
+        return _unreadable_plan(
+            "current setup", "unexpected languages value", unreadable
+        )
+    existing = sorted(set(raw_existing))
+    suite = current.get("query_suite")
+    suite_text = str(suite) if suite else "unset"
+    missing = [lang for lang in detected if lang not in existing]
+    if not missing:
+        return CodeScanningDefaultSetupPlan(
+            payload=None,
+            skip_reason=(
+                f"already configured (languages {', '.join(existing) or 'none'}, "
+                f"suite {suite_text})"
+            ),
+        )
+    payload: dict[str, object] = {
+        "state": "configured",
+        "languages": sorted(set(existing) | set(detected)),
+    }
+    if suite:
+        payload["query_suite"] = suite
+    return CodeScanningDefaultSetupPlan(payload=payload)
+
+
+def _code_scanning_default_setup_lines(
+    plan: CodeScanningDefaultSetupPlan, *, repo: str
+) -> list[str]:
+    """Human-readable lines for a plan (used by the dry run)."""
+    lines = [f"WARN  {w}" for w in plan.warnings]
+    if plan.payload is None:
+        lines.append(f"SKIP  {_CODE_SCANNING_DEFAULT_SETUP}: {plan.skip_reason}")
+        return lines
+    lines.append(
+        f"enable {_CODE_SCANNING_DEFAULT_SETUP}: PATCH "
+        f"/repos/{repo}/code-scanning/default-setup "
+        f"{json.dumps(plan.payload, sort_keys=True)}"
+    )
+    return lines
+
+
 def _enable_code_scanning_default_setup(
     *,
     repo_dir: Path,
@@ -2298,24 +2559,21 @@ def _enable_code_scanning_default_setup(
     warn: Callable[[str], None],
     languages: list[str] | None = None,
 ) -> None:
-    payload: dict[str, object] = {"state": "configured"}
-    codeql_languages = sorted(
-        {
-            _LANG_CODEQL_MAP[lang]
-            for lang in (languages or [])
-            if lang in _LANG_CODEQL_MAP
-        }
+    plan = _plan_code_scanning_default_setup(
+        repo_dir=repo_dir, env=env, repo=repo, languages=languages
     )
-    if codeql_languages:
-        payload["languages"] = codeql_languages
-        payload["query_suite"] = "extended"
+    for warning in plan.warnings:
+        warn(f"WARN  {warning}")
+    if plan.payload is None:
+        out(f"SKIP  {_CODE_SCANNING_DEFAULT_SETUP}: {plan.skip_reason}")
+        return
 
     cp = _api(
         repo_dir=repo_dir,
         env=env,
         method="PATCH",
         endpoint=f"/repos/{repo}/code-scanning/default-setup",
-        stdin_text=json.dumps(payload),
+        stdin_text=json.dumps(plan.payload),
     )
     if cp.returncode == 0:
         out("Enabled code scanning default setup.")
@@ -3099,7 +3357,11 @@ def _apply_settings(
         if gate is not None and not gate.code_scanning:
             out(f"[dry-run] {_CODE_SCANNING_SKIP_LINE}")
         else:
-            out("[dry-run] enable code scanning default setup")
+            codeql_plan = _plan_code_scanning_default_setup(
+                repo_dir=repo_dir, env=env, repo=repo, languages=languages
+            )
+            for line in _code_scanning_default_setup_lines(codeql_plan, repo=repo):
+                out(f"[dry-run] {line}")
         out("[dry-run] enable private vulnerability reporting when supported")
         return
 

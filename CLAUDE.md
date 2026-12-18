@@ -133,7 +133,13 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # branch + PR for it instead of just warning -- check for and merge that PR.
 # CodeQL default setup gets the repo's own known languages (mapped to CodeQL's language
 # identifiers) plus the extended query suite when languages are known, falling back to
-# GitHub's bare auto-detected default otherwise. `create` passes languages the same way:
+# GitHub's bare auto-detected default otherwise. `actions` (workflow injection,
+# pull_request_target mistakes) is added when the default branch has a
+# .github/workflows/*.yml/*.yaml. Never shrinks or downgrades (#406):
+# an advanced-setup workflow (github/codeql-action/analyze) -> SKIP; already configured ->
+# union of languages, existing suite kept, SKIP if nothing new. Fails closed (#407): any
+# unreadable workflow listing/file or current setup -> WARN + SKIP, no PATCH.
+# --dry-run prints the exact PATCH payload or the same WARN/SKIP lines. `create` passes languages the same way:
 # parsed from --languages when scaffolding, detected from disk for an existing directory.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
 
