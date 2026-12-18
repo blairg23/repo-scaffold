@@ -1957,3 +1957,87 @@ def test_cli_check_gate_default_branch(
     assert main([*argv, "--languages", "go"]) == 1
     assert "found: False" in capsys.readouterr().out
     assert fake.writes == []
+
+
+# --- code_quality skipped like apply does (#401) ----------------------------
+
+
+def _without_code_quality(live: dict[str, object]) -> dict[str, object]:
+    rules = live["rules"]
+    assert isinstance(rules, list)
+    live["rules"] = [r for r in rules if r["type"] != "code_quality"]
+    return live
+
+
+def test_check_gate_default_branch_missing_code_quality_is_note_not_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_without_code_quality(_live_default())])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert summary.exit_code == 0, summary.drifts
+    assert f"NOTE  default-branch ruleset: {create_ops._CODE_QUALITY_NOTE}" in lines
+    assert "PASS  default-branch ruleset" in lines
+    _only_gets(fake)
+
+
+def test_check_gate_default_branch_wrong_code_quality_still_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _live_default()
+    for rule in live["rules"]:  # type: ignore[union-attr]
+        if rule["type"] == "code_quality":
+            rule["parameters"] = {
+                "code_quality_tools": [{"tool": "CodeQL", "severity": "errors"}]
+            }
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default(fake, lines)
+    assert summary.exit_code == 1
+    assert not any(line.startswith("NOTE") for line in lines)
+
+
+def test_check_gate_default_branch_no_code_quality_still_checks_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _without_code_quality(_live_default())
+    _set_pr_param(live, "required_approving_review_count", 0)
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    summary = _check_default(fake, [])
+    assert summary.exit_code == 1
+    assert any(
+        d.startswith("pull_request.required_approving_review_count expected 1 got 0")
+        for d in summary.drifts
+    ), summary.drifts
+
+
+def test_check_gate_merge_gate_branch_never_prints_code_quality_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    assert _check(fake, lines).exit_code == 0
+    assert not any(line.startswith("NOTE") for line in lines)
+
+
+def test_lacks_code_quality_rule() -> None:
+    assert create_ops._lacks_code_quality_rule({"rules": [{"type": "creation"}]})
+    assert not create_ops._lacks_code_quality_rule(
+        {"rules": [{"type": "code_quality"}]}
+    )
+    assert not create_ops._lacks_code_quality_rule({})
+
+
+def test_cli_check_gate_accepts_gate_alias(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go", "--gate", "rook"]) == 0
+    out = capsys.readouterr().out
+    assert "NOTE  default-branch ruleset: code_quality rule absent" in out
+    assert "PASS  default-branch ruleset" in out

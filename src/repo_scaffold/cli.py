@@ -1089,9 +1089,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_gate_cmd.add_argument(
         "--profile",
+        "--gate",
+        dest="profile",
         choices=sorted(GATE_PROFILE_NAMES),
         default="rook",
-        help="Gate profile (default: rook)",
+        help="Gate profile (default: rook). --gate is an alias, matching apply rules",
     )
     check_gate_cmd.add_argument(
         "--approvals",

@@ -166,6 +166,7 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base -
 # checks from --languages, else repo config/detection).
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages go] [--approvals N]
+# A missing code_quality rule prints NOTE, not drift (apply skips it where GitHub rejects it, #401). --gate = --profile.
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]
