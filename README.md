@@ -243,6 +243,30 @@ Behavior:
 
 If `--repo` is omitted, resolves from `GH_REPO` or `GITHUB_ORG` + `GITHUB_REPO` from env/`.env`.
 
+### Bot merge gate (`--gate`, `apply gate`)
+
+The `rook` gate profile makes merges wait for Rook's GitHub App (`rook-meowy-review`, App ID 5973496):
+
+- `required_approving_review_count: 1` (override with `--approvals N`), stale-review dismissal on, last-push approval on, unattributed-change approval on (sent explicitly; GitHub defaults it to true). With `--approvals 0` both last-push and unattributed-change approval are sent false, so only the pinned `rook-approved` check gates the merge
+- required status check `rook-approved` pinned to `integration_id: 5973496`, so only a check run from that App satisfies it
+- `bypass_actors: []`: nobody can bypass the gate. It is sent on every create and update, so an update also removes actors added by hand
+
+```bash
+# Preview the default-branch ruleset with the gate profile (no writes)
+poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run
+# Report drift on every gate field
+poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook
+# Gate one branch only (pilot); previews unless --apply, idempotent on re-run
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --apply
+# Pilot cleanup: remove that branch's gate ruleset (previews unless --apply)
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove --apply
+# Read-only check of that branch's gate ruleset (exit 0 clean, 1 drift/missing, 3 could not verify)
+poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
+```
+
+`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It targets exactly `refs/heads/<branch>`: it refuses the repo's default branch (use `apply rules --gate` there), patterns (`* ? [ ]`), `~DEFAULT_BRANCH`/`~ALL` and `refs/` prefixes, and never edits any other ruleset. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Any bypass actor counts as drift, for `apply gate` and for `check rules --gate`. GitHub only returns `bypass_actors` to tokens that can manage rulesets; when it is missing the report says `UNKNOWN`, never unchanged (and `check rules` exits non-zero). Without `--gate`, `apply rules` and `check rules` behave exactly as before. `apply gate --remove` deletes only the ruleset with our exact name whose single target is `refs/heads/<branch>`. Without `--apply` it prints the ruleset id it would delete. No match exits 0 with `nothing to remove`. A ruleset with our name that targets anything else (other refs, extra includes or excludes, `~DEFAULT_BRANCH`, a non-branch target) is refused with exit 1, and nothing changes. `check gate` is read-only (GET requests only). It finds the ruleset the same way as `--remove`, compares it with the same payload and drift logic as `apply gate`, and prints enforcement, target refs, `bypass_actors`, the `rook-approved` integration_id and the required approval count, `require_last_push_approval` and `require_extra_approval_for_unattributed_changes` (`--approvals N` sets the expected count; default is the profile's). Exit 0 = no drift, 1 = drift (each field listed) or no ruleset, 3 = could not verify (a failed or unreadable read, or `bypass_actors` not returned); 3 wins over 1. Any condition other than `ref_name` (e.g. `repository_name`) is drift for both `check gate` and `apply gate`. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
+
 ### `project`
 
 Manage GitHub Projects directly.
@@ -322,7 +346,10 @@ poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]
 ```
+
+`pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked. Because `rook-approved` is the merge gate's own context, `pr status` refuses it (exit 2, nothing sent, dry-run included) unless you pass `--allow-gate-context`; a status posted with a personal token is only for that gate test, never a real approval. Other contexts need no flag.
 
 ---
 

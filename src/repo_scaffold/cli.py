@@ -19,6 +19,8 @@ from .backlog_ops import (
     resolve_authenticated_login,
     resolve_project_target_for_auth_check,
 )
+from .create_ops import GATE_PROFILES as GATE_PROFILE_NAMES
+from .create_ops import GATE_STATUS_CONTEXTS
 from .create_ops import (
     ConfigsCheckSummary,
     ConfigsSyncResult,
@@ -26,11 +28,15 @@ from .create_ops import (
     SettingsCheckSummary,
     TemplatesCheckSummary,
     TemplatesSyncResult,
+    apply_gate_ruleset,
+    check_gate_ruleset,
+    remove_gate_ruleset,
     apply_repository_settings,
     check_repository_configs,
     check_repository_settings,
     check_repository_templates,
     create_repository,
+    resolve_gate_profile,
     sync_repository_configs,
     sync_repository_ruleset,
     sync_repository_templates,
@@ -72,6 +78,14 @@ from .github_api import (
     label_create,
     label_delete,
     label_list,
+    COMMIT_STATUS_STATES,
+    commit_resolve_sha,
+    commit_status_create,
+    commit_status_endpoint,
+    commit_status_payload,
+    http_error_reason,
+    is_full_sha,
+    is_short_sha,
     pr_annotations,
     pr_check_sop,
     pr_checks,
@@ -537,6 +551,94 @@ def _resolve_body(body: str | None, body_file: str | None) -> str | None:
     return body
 
 
+_STATUS_NOT_CHECK_NOTE = (
+    "note: a commit status is not a check run; a required check pinned to an "
+    "App integration_id ignores it."
+)
+
+
+def _pr_status(ns: argparse.Namespace, repo: str, token: str) -> int:
+    """rs pr status: POST /repos/{repo}/statuses/{sha} (#381 gate pilot)."""
+    import json as _json
+
+    try:
+        payload = commit_status_payload(
+            ns.state, ns.context, ns.description, ns.target_url
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    gate_context = str(payload["context"])
+    if (
+        gate_context.strip().casefold() in {c.casefold() for c in GATE_STATUS_CONTEXTS}
+        and not ns.allow_gate_context
+    ):
+        print(
+            f"error: --context {gate_context!r} is the merge gate's required check. "
+            "A status posted with a personal token is only for the gate test "
+            "(#383/#384: proving it does NOT satisfy the App-pinned check); it is "
+            "never a real approval. Pass --allow-gate-context if that is what you "
+            "are doing.",
+            file=sys.stderr,
+        )
+        return 2
+
+    sha = ns.sha.strip()
+    if is_full_sha(sha):
+        sha = sha.lower()
+    elif not is_short_sha(sha):
+        print(
+            "error: --sha must be 40 hex characters (or a short hex SHA of 4-39 "
+            f"characters), got {ns.sha!r}",
+            file=sys.stderr,
+        )
+        return 2
+    elif ns.dry_run:
+        print(
+            f"[dry-run] short SHA {sha!r} not resolved (dry-run sends nothing); "
+            "pass the full 40-char SHA for the exact path",
+            file=sys.stderr,
+        )
+    else:
+        resolved = commit_resolve_sha(repo, sha, token)
+        if resolved.returncode != 0:
+            reason = http_error_reason(resolved, f"cannot resolve SHA {sha!r}")
+            print(f"error: resolving {sha!r}: {reason}", file=sys.stderr)
+            return 1
+        print(f"Resolved {sha} -> {resolved.stdout}")
+        sha = resolved.stdout
+
+    endpoint = commit_status_endpoint(repo, sha)
+    if ns.dry_run:
+        print(f"[dry-run] POST {endpoint}")
+        for line in _json.dumps(payload, indent=2).splitlines():
+            print(f"[dry-run] {line}")
+        print("[dry-run] nothing sent")
+        print(_STATUS_NOT_CHECK_NOTE)
+        return 0
+
+    cp = commit_status_create(repo, sha, token, payload)
+    if cp.returncode != 0:
+        reason = http_error_reason(cp, "failed posting commit status")
+        print(f"error: POST {endpoint}: {reason}", file=sys.stderr)
+        return 1
+    try:
+        created = _json.loads(cp.stdout)
+    except _json.JSONDecodeError:
+        created = {}
+    if not isinstance(created, dict):
+        created = {}
+    creator = created.get("creator")
+    login = creator.get("login", "?") if isinstance(creator, dict) else "?"
+    print(
+        f"Status posted: {payload['context']}={payload['state']} on {sha} "
+        f"(id {created.get('id', '?')}, by {login})"
+    )
+    print(_STATUS_NOT_CHECK_NOTE)
+    return 0
+
+
 def _add_apply_target_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--path", default=".", help="Target repository path (default: .)"
@@ -697,12 +799,31 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parent = argparse.ArgumentParser(add_help=False)
     _add_overwrite_policy_args(apply_parent)
 
+    def _add_gate_profile_args(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--gate",
+            choices=sorted(GATE_PROFILE_NAMES),
+            default=None,
+            help=(
+                "Bot merge-gate profile for the default-branch ruleset: required "
+                "approvals, dismiss stale reviews, last-push approval, and app-pinned "
+                "required checks (rook: rook-approved pinned to App 5973496). "
+                "Omit for the default profile."
+            ),
+        )
+        sub.add_argument(
+            "--approvals",
+            type=int,
+            default=None,
+            help="Override the gate profile's required approving review count",
+        )
+
     apply_cmd = subparsers.add_parser(
         "apply", help="Apply capabilities to an existing repo"
     )
     apply_sub = apply_cmd.add_subparsers(
         dest="apply_command",
-        metavar="{templates,ci,dependabot,backlog,rules,settings}",
+        metavar="{templates,ci,dependabot,backlog,rules,settings,gate}",
         required=True,
     )
 
@@ -808,6 +929,50 @@ def build_parser() -> argparse.ArgumentParser:
         dest="do_apply",
         help="Execute commands instead of only printing them",
     )
+    _add_gate_profile_args(apply_rules)
+
+    apply_gate_cmd = apply_sub.add_parser(
+        "gate",
+        parents=[apply_parent],
+        help=(
+            "Preview or create/update a merge-gate ruleset on one branch "
+            "(reviews + app-pinned required checks only)"
+        ),
+    )
+    apply_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    apply_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    apply_gate_cmd.add_argument(
+        "--profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook)",
+    )
+    apply_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Override the profile's required approving review count",
+    )
+    apply_gate_cmd.add_argument(
+        "--apply",
+        action="store_true",
+        dest="do_apply",
+        help="Create/update the ruleset instead of only previewing it",
+    )
+    apply_gate_cmd.add_argument(
+        "--remove",
+        action="store_true",
+        help=(
+            "Delete the merge-gate ruleset apply gate made for --branch (exact "
+            "name and single target only); previews unless --apply"
+        ),
+    )
 
     apply_settings_cmd = apply_sub.add_parser(
         "settings",
@@ -831,7 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_sub = check.add_subparsers(
         dest="check_command",
-        metavar="{rules,templates,settings,configs}",
+        metavar="{rules,templates,settings,configs,gate}",
         required=True,
     )
     check_rules = check_sub.add_parser(
@@ -847,6 +1012,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="all_repos",
         help="Target every repo in the local registry",
+    )
+    _add_gate_profile_args(check_rules)
+
+    check_gate_cmd = check_sub.add_parser(
+        "gate",
+        help=(
+            "Read-only: check the merge-gate ruleset on one branch (exit 0 clean, "
+            "1 drift or missing, 3 could not verify)"
+        ),
+    )
+    check_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    check_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the gate ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    check_gate_cmd.add_argument(
+        "--profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook)",
+    )
+    check_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Expected required approving review count (default: the profile's)",
     )
 
     check_templates_cmd = check_sub.add_parser(
@@ -1589,7 +1783,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_cmd = subparsers.add_parser("pr", help="Interact with GitHub pull requests")
     pr_sub = pr_cmd.add_subparsers(
         dest="pr_command",
-        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer}",
+        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer,wait,status}",
         required=True,
     )
 
@@ -1783,6 +1977,45 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1800,
         help="Max seconds to wait before giving up (default: 1800)",
+    )
+
+    pr_status_cmd = pr_sub.add_parser(
+        "status",
+        help=(
+            "Post a commit status on a SHA (POST /repos/R/statuses/S). A commit "
+            "status is NOT a check run and cannot satisfy an App-pinned required check"
+        ),
+    )
+    pr_status_cmd.add_argument("--repo", required=True)
+    pr_status_cmd.add_argument(
+        "--sha",
+        required=True,
+        help="Commit SHA: 40 hex chars, or a short SHA resolved via the API",
+    )
+    pr_status_cmd.add_argument(
+        "--context", required=True, help="Status context, e.g. rook-approved"
+    )
+    pr_status_cmd.add_argument(
+        "--state",
+        required=True,
+        choices=list(COMMIT_STATUS_STATES),
+    )
+    pr_status_cmd.add_argument("--description", default=None)
+    pr_status_cmd.add_argument("--target-url", dest="target_url", default=None)
+    pr_status_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        help="Print the exact request and send nothing",
+    )
+    pr_status_cmd.add_argument(
+        "--allow-gate-context",
+        action="store_true",
+        dest="allow_gate_context",
+        help=(
+            "Allow a gate context such as rook-approved (refused by default: it is "
+            "the merge gate; a personal-token status is only for the gate test)"
+        ),
     )
 
     branch_cmd = subparsers.add_parser("branch", help="Manage GitHub branches")
@@ -2550,14 +2783,71 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  required status checks: {', '.join(langs)}")
         return 0
 
+    if ns.mode == "apply" and ns.apply_command == "gate":
+        preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
+        if ns.remove:
+            if ns.approvals is not None:
+                print("--approvals cannot be used with --remove.", file=sys.stderr)
+                return 2
+            try:
+                gate_removal = remove_gate_ruleset(
+                    repo_dir=Path.cwd(),
+                    repo=ns.repo,
+                    branch=ns.branch,
+                    dry_run=preview_only,
+                    out=print,
+                )
+            except RuntimeError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print()
+            print("Summary:")
+            print(f"  repo: {gate_removal.repo}")
+            print(f"  branch: {gate_removal.branch}")
+            print(f"  ruleset: {gate_removal.ruleset_name}")
+            print(f"  action: {gate_removal.action}")
+            if preview_only:
+                print("  mode: dry-run")
+            return 0
+        try:
+            gate_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert gate_profile is not None
+            gate_result = apply_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=gate_profile,
+                dry_run=preview_only,
+                out=print,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_result.repo}")
+        print(f"  branch: {gate_result.branch}")
+        print(f"  ruleset: {gate_result.ruleset_name}")
+        print(f"  action: {gate_result.action}")
+        print(f"  drift items: {len(gate_result.drifts)}")
+        if preview_only:
+            print("  mode: dry-run")
+        return 0
+
     if ns.mode == "apply" and ns.apply_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            rules_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
         failures = 0
         for target_repo, repo_dir in targets:
+            gate_kwargs = {"gate": rules_gate} if rules_gate else {}
             try:
                 apply_repository_settings(
                     repo_dir=repo_dir,
@@ -2570,6 +2860,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **gate_kwargs,
                 )
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
@@ -2587,13 +2878,51 @@ def main(argv: list[str] | None = None) -> int:
             print("  settings applied: True")
         return 1 if failures else 0
 
+    if ns.mode == "check" and ns.check_command == "gate":
+        try:
+            check_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert check_profile is not None
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        try:
+            gate_check = check_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=check_profile,
+                out=print,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except RuntimeError as exc:
+            print(f"UNKNOWN merge-gate ruleset: could not verify: {exc}")
+            return 3
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_check.repo}")
+        print(f"  branch: {gate_check.branch}")
+        print(f"  ruleset: {gate_check.ruleset_name}")
+        print(f"  found: {gate_check.found}")
+        print(f"  drift items: {len(gate_check.drifts)}")
+        if gate_check.unknowns:
+            print(f"  checks unverified: {len(gate_check.unknowns)}")
+        return gate_check.exit_code
+
     if ns.mode == "check" and ns.check_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            check_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         total_failed = 0
         for target_repo, repo_dir in targets:
+            check_gate_kwargs = {"gate": check_gate} if check_gate else {}
             try:
                 check_summary: SettingsCheckSummary = check_repository_settings(
                     repo_dir=repo_dir,
@@ -2604,6 +2933,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **check_gate_kwargs,
                 )
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
@@ -3974,6 +4304,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(cp.stderr.strip(), file=sys.stderr)
             return cp.returncode
+
+        if ns.pr_command == "status":
+            return _pr_status(ns, target_repo, token)
 
     if ns.mode == "branch":
         import json as _json
