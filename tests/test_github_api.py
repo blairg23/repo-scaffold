@@ -1285,16 +1285,76 @@ _RUNS_ON_ONE_SHA = [
 ]
 
 
-def test_select_runs_failed_only_keeps_newest_failed_run_per_workflow() -> None:
+def test_select_runs_failed_only_reruns_every_failed_check_suite() -> None:
+    # Each run sits in its own check suite and GitHub counts every suite, so all
+    # three failed check-sop runs block the merge and all three are re-run (#413).
     selected, skipped = github_api._select_runs_to_rerun(_RUNS_ON_ONE_SHA, True)
 
-    assert [r["id"] for r in selected] == [103]
+    assert sorted(r["id"] for r in selected) == [101, 102, 103]
     assert {s["id"]: s["reason"] for s in skipped} == {
-        101: "superseded",
-        102: "superseded",
         201: "not failed",
         301: "in progress",
     }
+
+
+def _sop_run(
+    run_id: int, event: str, run_number: int, attempt: int, suite: int, conclusion: str
+) -> dict[str, object]:
+    run = _run(run_id, 7, run_number, conclusion)
+    run.update(
+        {
+            "name": "Validate PR review thread SOP",
+            "event": event,
+            "run_attempt": attempt,
+            "check_suite_id": suite,
+        }
+    )
+    return run
+
+
+# The five check-sop runs on RS#409 at 9c650dd (2026-12-18), as GitHub listed them.
+# The three failed suites blocked the merge although newer runs of the same
+# workflow and event passed.
+_PR_409_SOP_RUNS = [
+    _sop_run(50373144103, "pull_request_review", 471, 1, 136135356574, "success"),
+    _sop_run(
+        50371506856, "pull_request_review_comment", 470, 2, 136130919611, "success"
+    ),
+    _sop_run(50371505767, "pull_request_review", 469, 1, 136130915656, "failure"),
+    _sop_run(
+        50371502611, "pull_request_review_comment", 467, 1, 136130908160, "failure"
+    ),
+    _sop_run(50371502376, "pull_request", 466, 1, 136130907565, "failure"),
+]
+
+
+def test_select_runs_failed_only_pr_409_selects_exactly_the_three_failed_suites() -> (
+    None
+):
+    selected, skipped = github_api._select_runs_to_rerun(_PR_409_SOP_RUNS, True)
+
+    assert sorted(r["id"] for r in selected) == [50371502376, 50371502611, 50371505767]
+    assert {s["id"]: s["reason"] for s in skipped} == {
+        50373144103: "not failed",
+        50371506856: "not failed",
+    }
+
+
+def test_select_runs_failed_only_uses_newest_attempt_within_a_suite() -> None:
+    old = _sop_run(1, "pull_request", 5, 1, 900, "failure")
+    new = _sop_run(1, "pull_request", 5, 2, 900, "success")
+
+    selected, skipped = github_api._select_runs_to_rerun([old, new], True)
+
+    assert selected == []
+    assert [s["reason"] for s in skipped] == ["superseded", "not failed"]
+
+
+def test_select_runs_without_failed_only_still_keeps_newest_per_workflow() -> None:
+    selected, skipped = github_api._select_runs_to_rerun(_PR_409_SOP_RUNS, False)
+
+    assert [r["id"] for r in selected] == [50373144103]
+    assert sum(s["reason"] == "superseded" for s in skipped) == 4
 
 
 def test_select_runs_without_failed_only_reruns_newest_completed_runs() -> None:
@@ -1315,7 +1375,7 @@ def test_select_runs_failed_only_accepts_every_failed_conclusion(
     assert [r["id"] for r in selected] == [1]
 
 
-def test_pr_rerun_failed_only_posts_only_to_newest_failed_run() -> None:
+def test_pr_rerun_failed_only_posts_to_every_failed_suite() -> None:
     pr_payload = json.dumps({"head": {"sha": "abc123"}})
     runs_payload = json.dumps({"workflow_runs": _RUNS_ON_ONE_SHA})
     posted: list[str] = []
@@ -1333,17 +1393,19 @@ def test_pr_rerun_failed_only_posts_only_to_newest_failed_run() -> None:
 
     assert cp.returncode == 0
     assert posted == [
-        "https://api.github.com/repos/acme/repo/actions/runs/103/rerun-failed-jobs"
+        f"https://api.github.com/repos/acme/repo/actions/runs/{n}/rerun-failed-jobs"
+        for n in (101, 103, 102)
     ]
     result = json.loads(cp.stdout)
-    assert result["triggered"] == [103]
+    assert result["triggered"] == [101, 103, 102]
     assert result["errors"] == []
-    assert len(result["skipped"]) == 4
+    assert len(result["skipped"]) == 2
 
 
 def test_pr_rerun_reads_every_page_before_selecting() -> None:
-    # 100 newer check-sop runs fill page 1; CI's only (failed) run is on page 2.
-    page_1 = [_run(1000 + n, 1, 200 - n, "failure") for n in range(100)]
+    # 100 newer passing check-sop runs fill page 1; CI's only (failed) run is on
+    # page 2.
+    page_1 = [_run(1000 + n, 1, 200 - n, "success") for n in range(100)]
     page_2 = [_run(42, 2, 9, "failure")]
     pr_payload = json.dumps({"head": {"sha": "abc123"}})
     pages = [
@@ -1366,7 +1428,7 @@ def test_pr_rerun_reads_every_page_before_selecting() -> None:
     assert cp.returncode == 0
     run_pages = [u for u in requested if "/actions/runs?" in u]
     assert [u.endswith(f"page={n}") for n, u in enumerate(run_pages, 1)] == [True, True]
-    assert sorted(json.loads(cp.stdout)["triggered"]) == [42, 1000]
+    assert json.loads(cp.stdout)["triggered"] == [42]
 
 
 def test_pr_rerun_no_runs_returns_error() -> None:
