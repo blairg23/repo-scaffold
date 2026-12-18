@@ -98,6 +98,8 @@ poetry run repo-scaffold project undo --project-owner OWNER  # restore from last
 # Backlog
 poetry run repo-scaffold apply backlog --repo OWNER/REPO --path .
 poetry run repo-scaffold import backlog --repo OWNER/REPO
+# --with-project / --project-number / --project-title run a read-only Projects v2
+# permission preflight first; see AGENTS.md "Projects v2 permission preflight".
 
 # Scaffold generation
 poetry run repo-scaffold init --name NAME --languages go,gin,python,react --owner OWNER --out /path --yes

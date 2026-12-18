@@ -141,7 +141,9 @@ def _project_scope_hint(stderr: str) -> str:
     if "project scope" in lowered or "missing required token scopes" in lowered:
         return (
             "GitHub Projects access requires `project` scope. "
-            "Run: gh auth refresh -h github.com -s project (or use a token with project access)."
+            "Add the `project` scope to the classic token in GH_TOKEN/GITHUB_TOKEN "
+            "(https://github.com/settings/tokens), or replace that token with one "
+            "that has it."
         )
     return stderr
 

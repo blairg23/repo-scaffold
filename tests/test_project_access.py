@@ -13,6 +13,7 @@ from repo_scaffold.project_access import (
     HttpResponse,
     ProjectAccessResult,
     check_project_access,
+    is_valid_owner,
 )
 
 API = "https://api.github.com"
@@ -96,7 +97,9 @@ def test_classic_without_project_scope_fails(scopes: str) -> None:
     assert "'blairg23' (classic)" in res.message
     assert "organization 'enkithoth'" in res.message
     assert "classic token scope `project`" in res.message
-    assert "gh auth refresh -h github.com -s project" in res.message
+    assert "gh auth" not in res.message
+    assert "GH_TOKEN/GITHUB_TOKEN" in res.message
+    assert "https://github.com/settings/tokens" in res.message
     assert "Nothing was created." in res.message
     _assert_read_only(http)
 
@@ -240,6 +243,45 @@ def test_unknown_owner_fails() -> None:
     res = check_project_access("ghp_x", "nope", http=http)
     assert not res.ok
     assert "GET /users/nope returned HTTP 404" in res.message
+
+
+@pytest.mark.parametrize(
+    "owner",
+    ["enkithoth", "a", "Blair-G23", "a1-b2-c3", "x" * 39],
+)
+def test_valid_owner_slugs(owner: str) -> None:
+    assert is_valid_owner(owner)
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "",
+        "-lead",
+        "trail-",
+        "dou--ble",
+        "x" * 40,
+        "has space",
+        "a/b",
+        "../orgs",
+        "acme?per_page=1",
+        "under_score",
+        "dot.ted",
+        "ünï",
+    ],
+)
+def test_invalid_owner_rejected_before_any_request(owner: str) -> None:
+    http = FakeHttp({})
+    res = check_project_access("ghp_x", owner, project_number=3, http=http)
+    assert not res.ok
+    assert "is not a valid GitHub owner" in res.message
+    assert http.calls == []
+
+
+def test_scope_hint_missing_scope_has_no_gh_cli() -> None:
+    hint = backlog_ops._project_scope_hint("missing required token scopes: project")
+    assert "gh auth" not in hint
+    assert "GH_TOKEN/GITHUB_TOKEN" in hint
 
 
 # ---- wiring: apply_backlog / CLI ------------------------------------------

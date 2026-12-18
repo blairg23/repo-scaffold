@@ -25,6 +25,7 @@ How access is decided (verified against GitHub docs on 2026-12-17):
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -34,6 +35,18 @@ _GITHUB_API = "https://api.github.com"
 _API_VERSION = "2022-11-28"
 _FG_PAT_SETTINGS_URL = "https://github.com/settings/personal-access-tokens"
 _CLASSIC_PAT_SETTINGS_URL = "https://github.com/settings/tokens"
+
+# GitHub login rules (users and orgs): 1-39 chars, ASCII letters, digits and
+# single hyphens, no leading or trailing hyphen. The owner is interpolated into
+# REST paths (``/users/{owner}``, ``/orgs/{owner}/projectsV2``) and passed to
+# GraphQL, so anything else is rejected before a request is made.
+_OWNER_RE = re.compile(r"^(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)$")
+
+
+def is_valid_owner(owner: str) -> bool:
+    """True if ``owner`` is a syntactically valid GitHub user/org login."""
+    return bool(_OWNER_RE.fullmatch(owner))
+
 
 # (status, lower-cased headers, body)
 HttpResponse = tuple[int, Mapping[str, str], str]
@@ -142,6 +155,20 @@ def check_project_access(
     http: HttpFn = _default_http,
 ) -> ProjectAccessResult:
     """Decide, without side effects, whether ``token`` can manage owner's Projects v2."""
+    if not is_valid_owner(owner):
+        return ProjectAccessResult(
+            ok=False,
+            login="?",
+            token_kind="unknown",
+            owner=owner,
+            owner_type="unknown",
+            message=(
+                f"GitHub Projects preflight failed: {owner!r} is not a valid GitHub "
+                "owner (1-39 letters, digits or single hyphens, no leading or "
+                "trailing hyphen). Check --project-owner / the --repo owner. "
+                "Nothing was requested or created."
+            ),
+        )
     status, headers, body = http("GET", f"{_GITHUB_API}/user", token, None)
     user = _json(body)
     if status != 200 or not isinstance(user, dict) or not user.get("login"):
@@ -203,8 +230,10 @@ def check_project_access(
             have = ", ".join(scopes) or "none"
             return fail(
                 "classic token scope `project` (`read:project` is read-only)",
-                "run `gh auth refresh -h github.com -s project`, or add the "
-                f"`project` scope at {_CLASSIC_PAT_SETTINGS_URL}.",
+                f"add the `project` scope to this token at {_CLASSIC_PAT_SETTINGS_URL} "
+                "(editing a classic token's scopes keeps its value), or create a "
+                "token that has it and replace the value of GH_TOKEN/GITHUB_TOKEN "
+                "(environment or the repo's .env) with it.",
                 f"Token scopes: {have}.",
             )
         how = "classic token has `project` scope"
