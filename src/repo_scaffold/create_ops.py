@@ -917,6 +917,138 @@ def apply_gate_ruleset(
     )
 
 
+def _gate_ruleset_target_problem(ruleset: dict[str, object], branch: str) -> str | None:
+    """Why ``ruleset`` is not exactly our gate on ``branch`` (None = it is).
+
+    Strict on purpose: remove only deletes a ruleset whose single target is
+    ``refs/heads/<branch>``, so a same-named ruleset aimed anywhere else is
+    never touched.
+    """
+    if ruleset.get("target") != "branch":
+        return f"target is {ruleset.get('target')!r}, not 'branch'"
+    conditions = ruleset.get("conditions")
+    if not isinstance(conditions, dict) or set(conditions) != {"ref_name"}:
+        return f"conditions are {conditions!r}, expected only ref_name"
+    ref_name = conditions.get("ref_name")
+    if not isinstance(ref_name, dict):
+        return f"conditions.ref_name is {ref_name!r}"
+    include = ref_name.get("include")
+    want = [f"refs/heads/{branch}"]
+    if include != want:
+        return f"ref_name.include is {include!r}, expected {want!r}"
+    if ref_name.get("exclude") not in ([], None):
+        return f"ref_name.exclude is {ref_name.get('exclude')!r}, expected []"
+    return None
+
+
+def _remove_gate_ruleset(
+    *,
+    repo_dir: Path,
+    env: dict[str, str],
+    repo: str,
+    branch: str,
+    dry_run: bool,
+    out: Callable[[str], None],
+) -> GateRulesetResult:
+    """Delete the merge-gate ruleset ``apply gate`` made for ``branch``.
+
+    Matches by our exact ruleset name AND a single ``refs/heads/<branch>``
+    target. No match is a no-op; a name match with any other target is
+    refused without writing anything.
+    """
+    if not _is_plain_branch_name(branch):
+        raise RuntimeError(f"--branch must be a plain branch name, got {branch!r}.")
+    name = _gate_ruleset_name(branch)
+    prefix = "[dry-run] " if dry_run else ""
+    try:
+        listed = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
+    except RuntimeError as exc:
+        raise _rulesets_api_error(str(exc), f"Failed listing rulesets for {repo}.")
+    matches = [item for item in listed if item.get("name") == name]
+    if not matches:
+        out(f"{prefix}merge-gate ruleset {name!r} on {repo}: nothing to remove")
+        return GateRulesetResult(
+            repo=repo,
+            branch=branch,
+            ruleset_name=name,
+            action="nothing to remove",
+            drifts=(),
+        )
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Refusing to remove: {len(matches)} rulesets on {repo} are named "
+            f"{name!r}; nothing changed."
+        )
+    ruleset_id = matches[0].get("id")
+    if not isinstance(ruleset_id, int):
+        raise RuntimeError(f"Ruleset {name!r} exists but is missing a numeric id.")
+    try:
+        detail = _get_repo_ruleset(
+            repo_dir=repo_dir, env=env, repo=repo, ruleset_id=ruleset_id
+        )
+    except RuntimeError as exc:
+        raise _rulesets_api_error(str(exc), f"Failed loading ruleset {ruleset_id}.")
+    problem = _gate_ruleset_target_problem(detail, branch)
+    if problem is not None:
+        raise RuntimeError(
+            f"Refusing to remove ruleset {ruleset_id} {name!r} on {repo}: {problem}; "
+            "nothing changed."
+        )
+    if dry_run:
+        out(
+            f"{prefix}would delete merge-gate ruleset {ruleset_id} {name!r} on "
+            f"{repo} (targets refs/heads/{branch})"
+        )
+        return GateRulesetResult(
+            repo=repo,
+            branch=branch,
+            ruleset_name=name,
+            action=f"planned remove {ruleset_id}",
+            drifts=(),
+        )
+    cp = _api(
+        repo_dir=repo_dir,
+        env=env,
+        method="DELETE",
+        endpoint=f"/repos/{repo}/rulesets/{ruleset_id}",
+    )
+    if cp.returncode != 0:
+        raise _rulesets_api_error(
+            cp.stderr or cp.stdout or "",
+            f"Failed to delete merge-gate ruleset {ruleset_id} {name!r}.",
+        )
+    out(f"Deleted ruleset {ruleset_id} {name!r}.")
+    return GateRulesetResult(
+        repo=repo,
+        branch=branch,
+        ruleset_name=name,
+        action=f"removed {ruleset_id}",
+        drifts=(),
+    )
+
+
+def remove_gate_ruleset(
+    *,
+    repo_dir: Path,
+    repo: str,
+    branch: str,
+    dry_run: bool,
+    out: Callable[[str], None] = print,
+) -> GateRulesetResult:
+    """Preview (dry_run) or delete the merge-gate ruleset on one branch."""
+    _ensure_tools()
+    env = _build_env(repo_dir)
+    _ensure_gh_auth(repo_dir, env)
+    return _remove_gate_ruleset(
+        repo_dir=repo_dir.resolve(),
+        env=env,
+        repo=repo,
+        branch=branch,
+        dry_run=dry_run,
+        out=out,
+    )
+
+
 def _minimal_dependabot_yml(languages: list[str] | None) -> str:
     ecosystems: dict[str, str] = {"github-actions": "/"}
     for lang in languages or []:

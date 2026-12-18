@@ -28,6 +28,7 @@ from .create_ops import (
     TemplatesCheckSummary,
     TemplatesSyncResult,
     apply_gate_ruleset,
+    remove_gate_ruleset,
     apply_repository_settings,
     check_repository_configs,
     check_repository_settings,
@@ -946,6 +947,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="do_apply",
         help="Create/update the ruleset instead of only previewing it",
+    )
+    apply_gate_cmd.add_argument(
+        "--remove",
+        action="store_true",
+        help=(
+            "Delete the merge-gate ruleset apply gate made for --branch (exact "
+            "name and single target only); previews unless --apply"
+        ),
     )
 
     apply_settings_cmd = apply_sub.add_parser(
@@ -2722,6 +2731,30 @@ def main(argv: list[str] | None = None) -> int:
 
     if ns.mode == "apply" and ns.apply_command == "gate":
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
+        if ns.remove:
+            if ns.approvals is not None:
+                print("--approvals cannot be used with --remove.", file=sys.stderr)
+                return 2
+            try:
+                gate_removal = remove_gate_ruleset(
+                    repo_dir=Path.cwd(),
+                    repo=ns.repo,
+                    branch=ns.branch,
+                    dry_run=preview_only,
+                    out=print,
+                )
+            except RuntimeError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print()
+            print("Summary:")
+            print(f"  repo: {gate_removal.repo}")
+            print(f"  branch: {gate_removal.branch}")
+            print(f"  ruleset: {gate_removal.ruleset_name}")
+            print(f"  action: {gate_removal.action}")
+            if preview_only:
+                print("  mode: dry-run")
+            return 0
         try:
             gate_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
             assert gate_profile is not None

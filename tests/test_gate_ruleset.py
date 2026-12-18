@@ -953,3 +953,207 @@ def test_cli_apply_gate_refuses_fnmatch_branch(
     assert rc == 1
     assert "plain branch name" in capsys.readouterr().err
     assert fake.writes == []
+
+
+# --- apply gate --remove (pilot cleanup) -----------------------------------
+
+PILOT = "gate-pilot/base"
+
+
+def _our_gate(rid: int = 7, branch: str = PILOT) -> dict[str, object]:
+    live = _live_copy(create_ops._gate_ruleset_payload(branch=branch, gate=ROOK))
+    live["id"] = rid
+    return live
+
+
+def _remove(fake: FakeGitHub, *, dry_run: bool, lines: list[str]) -> GateRulesetResult:
+    return create_ops._remove_gate_ruleset(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        branch=PILOT,
+        dry_run=dry_run,
+        out=lines.append,
+    )
+
+
+def test_remove_gate_deletes_only_the_matching_ruleset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = _our_gate(rid=3, branch="other")
+    default = {"id": 1, "name": "default-branch (managed by repo-scaffold)"}
+    fake = FakeGitHub([default, other, _our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    result = _remove(fake, dry_run=False, lines=lines)
+    assert result.action == "removed 7"
+    assert [(m, e) for m, e, _ in fake.writes] == [
+        ("DELETE", "/repos/acme/r/rulesets/7")
+    ]
+    assert f"Deleted ruleset 7 {create_ops._gate_ruleset_name(PILOT)!r}." in lines
+
+
+def test_remove_gate_no_match_is_nothing_to_remove(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=3, branch="other")])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    result = _remove(fake, dry_run=False, lines=lines)
+    assert result.action == "nothing to remove"
+    assert lines[-1].endswith(": nothing to remove")
+    assert fake.writes == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r["conditions"]["ref_name"].update(include=["~DEFAULT_BRANCH"]),
+        lambda r: r["conditions"]["ref_name"].update(
+            include=["refs/heads/gate-pilot/base", "refs/heads/main"]
+        ),
+        lambda r: r["conditions"]["ref_name"].update(include=["refs/heads/main"]),
+        lambda r: r["conditions"]["ref_name"].update(exclude=["refs/heads/x"]),
+        lambda r: r["conditions"].update(repository_name={"include": ["~ALL"]}),
+        lambda r: r.update(target="tag"),
+        lambda r: r.update(conditions=None),
+        lambda r: r["conditions"].update(ref_name="refs/heads/gate-pilot/base"),
+    ],
+)
+def test_remove_gate_refuses_name_collision_with_other_target(
+    monkeypatch: pytest.MonkeyPatch, mutate: object
+) -> None:
+    impostor = _our_gate(rid=9)
+    mutate(impostor)  # type: ignore[operator]
+    fake = FakeGitHub([impostor])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    for dry_run in (False, True):
+        with pytest.raises(RuntimeError, match="Refusing to remove ruleset 9"):
+            _remove(fake, dry_run=dry_run, lines=[])
+    assert fake.writes == []
+
+
+def test_remove_gate_refuses_duplicate_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=7), _our_gate(rid=8)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    with pytest.raises(RuntimeError, match="2 rulesets on acme/r are named"):
+        _remove(fake, dry_run=False, lines=[])
+    assert fake.writes == []
+
+
+def test_remove_gate_dry_run_prints_id_and_never_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    result = _remove(fake, dry_run=True, lines=lines)
+    assert result.action == "planned remove 7"
+    assert lines == [
+        f"[dry-run] would delete merge-gate ruleset 7 "
+        f"{create_ops._gate_ruleset_name(PILOT)!r} on acme/r "
+        f"(targets refs/heads/{PILOT})"
+    ]
+    assert fake.writes == []
+
+
+def test_remove_gate_rejects_pattern_branch_and_bad_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    with pytest.raises(RuntimeError, match="plain branch name"):
+        create_ops._remove_gate_ruleset(
+            repo_dir=Path("."),
+            env={},
+            repo="acme/r",
+            branch="gate-*",
+            dry_run=True,
+            out=lambda _l: None,
+        )
+    assert fake.reads == []
+    fake.rulesets = [{"id": "x", "name": create_ops._gate_ruleset_name(PILOT)}]
+    with pytest.raises(RuntimeError, match="missing a numeric id"):
+        _remove(fake, dry_run=True, lines=[])
+
+
+def test_remove_gate_api_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    fake.fail_list = "HTTP 403: Upgrade to GitHub Pro or make this repository public"
+    with pytest.raises(RuntimeError, match="private repo on Free plan"):
+        _remove(fake, dry_run=True, lines=[])
+    fake.fail_list = None
+    fake.fail_write = "HTTP 500: boom"
+    with pytest.raises(RuntimeError, match="HTTP 500: boom"):
+        _remove(fake, dry_run=False, lines=[])
+
+    def _get_fails(**_kw: object) -> dict[str, object]:
+        raise RuntimeError("HTTP 404: Not Found")
+
+    monkeypatch.setattr(create_ops, "_get_repo_ruleset", _get_fails)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        _remove(fake, dry_run=True, lines=[])
+
+
+def test_remove_gate_ruleset_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(create_ops, "_ensure_tools", lambda: None)
+    monkeypatch.setattr(create_ops, "_build_env", lambda _d: {"GH_TOKEN": "x"})
+    monkeypatch.setattr(create_ops, "_ensure_gh_auth", lambda _d, _e: None)
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    result = create_ops.remove_gate_ruleset(
+        repo_dir=Path("."), repo="acme/r", branch=PILOT, dry_run=True, out=print
+    )
+    assert result.action == "nothing to remove"
+
+
+def _cli_remove_setup(
+    monkeypatch: pytest.MonkeyPatch, rulesets: list[dict[str, object]]
+) -> FakeGitHub:
+    monkeypatch.setattr(create_ops, "_ensure_tools", lambda: None)
+    monkeypatch.setattr(create_ops, "_build_env", lambda _d: {"GH_TOKEN": "x"})
+    monkeypatch.setattr(create_ops, "_ensure_gh_auth", lambda _d, _e: None)
+    fake = FakeGitHub(rulesets)
+    monkeypatch.setattr(create_ops, "_api", fake)
+    return fake
+
+
+def test_cli_apply_gate_remove_previews_then_deletes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = _cli_remove_setup(monkeypatch, [_our_gate(rid=7)])
+    argv = ["apply", "gate", "--repo", "acme/r", "--branch", PILOT, "--remove"]
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert "would delete merge-gate ruleset 7" in out
+    assert "action: planned remove 7" in out
+    assert "mode: dry-run" in out
+    assert fake.writes == []
+
+    assert main([*argv, "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "action: removed 7" in out
+    assert "mode: dry-run" not in out
+    assert [m for m, _e, _b in fake.writes] == ["DELETE"]
+
+
+def test_cli_apply_gate_remove_nothing_and_refusal_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["apply", "gate", "--repo", "acme/r", "--branch", PILOT, "--remove"]
+    _cli_remove_setup(monkeypatch, [])
+    assert main([*argv, "--apply"]) == 0
+    assert "nothing to remove" in capsys.readouterr().out
+
+    impostor = _our_gate(rid=9)
+    impostor["conditions"] = {
+        "ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}
+    }
+    fake = _cli_remove_setup(monkeypatch, [impostor])
+    assert main([*argv, "--apply"]) == 1
+    assert "Refusing to remove ruleset 9" in capsys.readouterr().err
+    assert fake.writes == []
+
+    assert main([*argv, "--approvals", "1"]) == 2
+    assert "--approvals cannot be used with --remove" in capsys.readouterr().err

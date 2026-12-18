@@ -351,6 +351,10 @@ poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook             #
 # `~DEFAULT_BRANCH`/`~ALL` and `refs/`. Any bypass actor is DRIFT; if the API omits
 # `bypass_actors` (token without admin) the result is UNKNOWN, never "unchanged".
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [--apply]
+# Pilot cleanup: delete ONLY the ruleset apply gate made for --branch (exact name AND
+# refs/heads/<branch> as its only target). Dry run prints the ruleset id; no match
+# exits 0 "nothing to remove"; a same-named ruleset with any other target is refused.
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove [--apply]
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]
