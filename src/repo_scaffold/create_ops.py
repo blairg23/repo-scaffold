@@ -741,6 +741,9 @@ def _ruleset_drift(desired: dict[str, object], actual: dict[str, object]) -> lis
         drifts.append(
             f"conditions.ref_name expected {want_ref_name!r} got {have_ref!r}"
         )
+    if isinstance(have_cond, dict) and isinstance(want_ref, dict):
+        for extra_key in sorted(set(have_cond) - set(want_ref)):
+            drifts.append(f"conditions.{extra_key} unexpected {have_cond[extra_key]!r}")
 
     def _rule_map(raw: object) -> dict[str, dict[str, object]]:
         found: dict[str, dict[str, object]] = {}
@@ -1051,6 +1054,211 @@ def remove_gate_ruleset(
         repo=repo,
         branch=branch,
         dry_run=dry_run,
+        out=out,
+    )
+
+
+@dataclass(frozen=True)
+class GateCheckSummary:
+    repo: str
+    branch: str
+    ruleset_name: str
+    ruleset_id: int | None
+    found: bool
+    drifts: tuple[str, ...]
+    unknowns: tuple[str, ...]
+
+    @property
+    def exit_code(self) -> int:
+        """3 = could not verify (wins), 1 = drift or no ruleset, 0 = clean."""
+        if self.unknowns:
+            return 3
+        if self.drifts or not self.found:
+            return 1
+        return 0
+
+
+def _gate_check_fields(
+    ruleset: dict[str, object], gate: GateProfile
+) -> list[tuple[str, str]]:
+    """The fields a human checks on a gate ruleset, as (label, value) lines."""
+    fields: list[tuple[str, str]] = [
+        ("enforcement", repr(ruleset.get("enforcement"))),
+        ("target", repr(ruleset.get("target"))),
+    ]
+    conditions = ruleset.get("conditions")
+    ref_name = conditions.get("ref_name") if isinstance(conditions, dict) else None
+    if isinstance(ref_name, dict):
+        fields.append(("target refs include", repr(ref_name.get("include"))))
+        fields.append(("target refs exclude", repr(ref_name.get("exclude"))))
+    else:
+        fields.append(("target refs", repr(ref_name)))
+    fields.append(
+        (
+            "bypass_actors",
+            (
+                repr(ruleset.get("bypass_actors"))
+                if "bypass_actors" in ruleset
+                else "(not returned by the API)"
+            ),
+        )
+    )
+    rules: dict[str, dict[str, object]] = {}
+    raw_rules = ruleset.get("rules")
+    if isinstance(raw_rules, list):
+        for item in raw_rules:
+            if isinstance(item, dict) and isinstance(item.get("type"), str):
+                rules[str(item["type"])] = item
+    status_params = rules.get("required_status_checks", {}).get("parameters")
+    entries = (
+        status_params.get("required_status_checks")
+        if isinstance(status_params, dict)
+        else None
+    )
+    for context, _ in gate.app_checks:
+        pins = [
+            item.get("integration_id")
+            for item in (entries if isinstance(entries, list) else [])
+            if isinstance(item, dict) and item.get("context") == context
+        ]
+        value = (
+            "missing"
+            if not pins
+            else ", ".join(f"integration_id {pin!r}" for pin in pins)
+        )
+        fields.append((f"required check {context!r}", value))
+    pr_params = rules.get("pull_request", {}).get("parameters")
+    approvals = (
+        pr_params.get("required_approving_review_count")
+        if isinstance(pr_params, dict)
+        else None
+    )
+    fields.append(("required approvals", repr(approvals)))
+    return fields
+
+
+def _check_gate_ruleset(
+    *,
+    repo_dir: Path,
+    env: dict[str, str],
+    repo: str,
+    branch: str,
+    gate: GateProfile,
+    out: Callable[[str], None],
+) -> GateCheckSummary:
+    """Read-only: compare the branch's gate ruleset with what apply gate sends.
+
+    Uses the same payload builder and ``_ruleset_drift`` as ``apply gate``, so
+    check and apply cannot disagree. Only GET requests are made. A failed or
+    unreadable read is UNKNOWN (exit 3), never PASS.
+    """
+    if not _is_plain_branch_name(branch):
+        raise ValueError(f"--branch must be a plain branch name, got {branch!r}.")
+    desired = _gate_ruleset_payload(branch=branch, gate=gate)
+    name = str(desired["name"])
+    out(f"check merge-gate ruleset {name!r} on {repo}")
+
+    def _unknown(reason: str, ruleset_id: int | None = None) -> GateCheckSummary:
+        line = f"UNKNOWN merge-gate ruleset: could not verify: {reason}"
+        out(line)
+        return GateCheckSummary(
+            repo=repo,
+            branch=branch,
+            ruleset_name=name,
+            ruleset_id=ruleset_id,
+            found=ruleset_id is not None,
+            drifts=(),
+            unknowns=(line,),
+        )
+
+    try:
+        listed = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
+    except RuntimeError as exc:
+        return _unknown(str(_rulesets_api_error(str(exc), "listing rulesets failed")))
+    matches = [item for item in listed if item.get("name") == name]
+    if not matches:
+        out(f"DRIFT merge-gate ruleset: no ruleset named {name!r}")
+        return GateCheckSummary(
+            repo=repo,
+            branch=branch,
+            ruleset_name=name,
+            ruleset_id=None,
+            found=False,
+            drifts=("ruleset missing",),
+            unknowns=(),
+        )
+    if len(matches) > 1:
+        detail = f"{len(matches)} rulesets named {name!r}"
+        out(f"DRIFT merge-gate ruleset: {detail}")
+        return GateCheckSummary(
+            repo=repo,
+            branch=branch,
+            ruleset_name=name,
+            ruleset_id=None,
+            found=True,
+            drifts=(detail,),
+            unknowns=(),
+        )
+    ruleset_id = matches[0].get("id")
+    if not isinstance(ruleset_id, int):
+        return _unknown(f"ruleset {name!r} has no numeric id")
+    try:
+        actual = _get_repo_ruleset(
+            repo_dir=repo_dir, env=env, repo=repo, ruleset_id=ruleset_id
+        )
+    except RuntimeError as exc:
+        return _unknown(
+            str(_rulesets_api_error(str(exc), f"loading ruleset {ruleset_id} failed")),
+            ruleset_id,
+        )
+
+    out(f"ruleset id: {ruleset_id}")
+    for label, value in _gate_check_fields(actual, gate):
+        out(f"  {label}: {value}")
+    drifts: list[str] = []
+    unknowns: list[str] = []
+    for detail in _ruleset_drift(desired, actual):
+        if _is_unknown_detail(detail):
+            line = (
+                "UNKNOWN merge-gate ruleset: could not verify: "
+                f"{detail[len(_UNKNOWN_PREFIX):]}"
+            )
+            unknowns.append(line)
+            out(line)
+        else:
+            drifts.append(detail)
+            out(f"DRIFT merge-gate ruleset: {detail}")
+    if not drifts and not unknowns:
+        out("PASS  merge-gate ruleset")
+    return GateCheckSummary(
+        repo=repo,
+        branch=branch,
+        ruleset_name=name,
+        ruleset_id=ruleset_id,
+        found=True,
+        drifts=tuple(drifts),
+        unknowns=tuple(unknowns),
+    )
+
+
+def check_gate_ruleset(
+    *,
+    repo_dir: Path,
+    repo: str,
+    branch: str,
+    gate: GateProfile,
+    out: Callable[[str], None] = print,
+) -> GateCheckSummary:
+    """Read-only check of the merge-gate ruleset on one branch."""
+    _ensure_tools()
+    env = _build_env(repo_dir)
+    _ensure_gh_auth(repo_dir, env)
+    return _check_gate_ruleset(
+        repo_dir=repo_dir.resolve(),
+        env=env,
+        repo=repo,
+        branch=branch,
+        gate=gate,
         out=out,
     )
 

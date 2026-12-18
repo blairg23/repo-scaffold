@@ -1157,3 +1157,296 @@ def test_cli_apply_gate_remove_nothing_and_refusal_exit_codes(
 
     assert main([*argv, "--approvals", "1"]) == 2
     assert "--approvals cannot be used with --remove" in capsys.readouterr().err
+
+
+# --- check gate (read-only, for the runbook) -------------------------------
+
+
+def _check(
+    fake: FakeGitHub, lines: list[str], gate: GateProfile = ROOK
+) -> create_ops.GateCheckSummary:
+    return create_ops._check_gate_ruleset(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        branch=PILOT,
+        gate=gate,
+        out=lines.append,
+    )
+
+
+def _only_gets(fake: FakeGitHub) -> None:
+    assert fake.writes == []
+    assert all(e.startswith("/repos/acme/r/rulesets") for e in fake.reads)
+
+
+def test_check_gate_clean_prints_fields_and_exits_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([{"id": 1, "name": "other"}, _our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert summary.exit_code == 0
+    assert (summary.ruleset_id, summary.found, summary.drifts) == (7, True, ())
+    assert lines[1:] == [
+        "ruleset id: 7",
+        "  enforcement: 'active'",
+        "  target: 'branch'",
+        f"  target refs include: ['refs/heads/{PILOT}']",
+        "  target refs exclude: []",
+        "  bypass_actors: []",
+        "  required check 'rook-approved': integration_id 5973496",
+        "  required approvals: 1",
+        "PASS  merge-gate ruleset",
+    ]
+    _only_gets(fake)
+
+
+def _set_pr_param(live: dict[str, object], key: str, value: object) -> None:
+    _rules(live)["pull_request"]["parameters"][key] = value  # type: ignore[index]
+
+
+def _set_checks(live: dict[str, object], entries: list[dict[str, object]]) -> None:
+    _rules(live)["required_status_checks"]["parameters"][  # type: ignore[index]
+        "required_status_checks"
+    ] = entries
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        (
+            lambda r: r.update(enforcement="evaluate"),
+            "enforcement expected 'active' got 'evaluate'",
+        ),
+        (
+            lambda r: r.update(enforcement="disabled"),
+            "enforcement expected 'active' got 'disabled'",
+        ),
+        (
+            lambda r: r["conditions"]["ref_name"].update(include=["~DEFAULT_BRANCH"]),
+            "conditions.ref_name expected",
+        ),
+        (
+            lambda r: r["conditions"]["ref_name"].update(
+                include=[f"refs/heads/{PILOT}", "refs/heads/main"]
+            ),
+            "conditions.ref_name expected",
+        ),
+        (
+            lambda r: r["conditions"]["ref_name"].update(exclude=["refs/heads/x"]),
+            "conditions.ref_name expected",
+        ),
+        (
+            lambda r: r["conditions"].update(repository_name={"include": ["~ALL"]}),
+            "conditions.repository_name unexpected",
+        ),
+        (
+            lambda r: r.update(bypass_actors=[BYPASS_ACTOR]),
+            "bypass_actors expected [] got",
+        ),
+        (
+            lambda r: _set_checks(r, [{"context": "rook-approved"}]),
+            "required_status_checks unexpected 'rook-approved'",
+        ),
+        (
+            lambda r: _set_checks(
+                r, [{"context": "rook-approved", "integration_id": 1}]
+            ),
+            "required_status_checks unexpected 'rook-approved'@1",
+        ),
+        (
+            lambda r: _set_checks(r, []),
+            "required_status_checks missing 'rook-approved'@5973496",
+        ),
+        (
+            lambda r: _set_pr_param(r, "required_approving_review_count", 0),
+            "pull_request.required_approving_review_count expected 1 got 0",
+        ),
+    ],
+)
+def test_check_gate_flags_each_drift_field(
+    monkeypatch: pytest.MonkeyPatch, mutate: object, expected: str
+) -> None:
+    live = _our_gate(rid=7)
+    mutate(live)  # type: ignore[operator]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert summary.exit_code == 1
+    assert any(d.startswith(expected) for d in summary.drifts), summary.drifts
+    assert any(
+        line.startswith(f"DRIFT merge-gate ruleset: {expected}") for line in lines
+    )
+    assert "PASS  merge-gate ruleset" not in lines
+    _only_gets(fake)
+
+
+def test_check_gate_approvals_override_is_the_expected_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])  # live ruleset has 1 approval
+    monkeypatch.setattr(create_ops, "_api", fake)
+    two = resolve_gate_profile("rook", approvals=2)
+    assert two is not None
+    summary = _check(fake, [], gate=two)
+    assert summary.drifts == (
+        "pull_request.required_approving_review_count expected 2 got 1",
+    )
+    live = _our_gate(rid=7)
+    _set_pr_param(live, "required_approving_review_count", 2)
+    fake.rulesets = [live]
+    assert _check(fake, [], gate=two).exit_code == 0
+
+
+def test_check_gate_shows_missing_and_wrong_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _our_gate(rid=7)
+    _set_checks(live, [])
+    live["rules"] = [r for r in live["rules"] if r["type"] != "pull_request"]  # type: ignore[attr-defined]
+    live["conditions"] = None
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    assert _check(fake, lines).exit_code == 1
+    assert "  target refs: None" in lines
+    assert "  required check 'rook-approved': missing" in lines
+    assert "  required approvals: None" in lines
+
+
+def test_check_gate_missing_ruleset_exits_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=3, branch="other")])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert (summary.found, summary.exit_code) == (False, 1)
+    assert lines[-1].startswith("DRIFT merge-gate ruleset: no ruleset named")
+    _only_gets(fake)
+
+
+def test_check_gate_duplicate_names_is_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=7), _our_gate(rid=8)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    summary = _check(fake, [])
+    assert summary.exit_code == 1
+    assert summary.drifts == (
+        f"2 rulesets named {create_ops._gate_ruleset_name(PILOT)!r}",
+    )
+
+
+def test_check_gate_list_error_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    fake.fail_list = "HTTP 403: Upgrade to GitHub Pro or make this repository public"
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert summary.exit_code == 3
+    assert lines[-1] == (
+        "UNKNOWN merge-gate ruleset: could not verify: "
+        "rulesets unavailable: private repo on Free plan"
+    )
+
+
+def test_check_gate_detail_error_and_bad_json_exit_3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    monkeypatch.setattr(create_ops, "_api", fake)
+
+    def _boom(**_kw: object) -> dict[str, object]:
+        raise RuntimeError("HTTP 404: Not Found")
+
+    monkeypatch.setattr(create_ops, "_get_repo_ruleset", _boom)
+    summary = _check(fake, [])
+    assert (summary.exit_code, summary.ruleset_id) == (3, 7)
+    assert "HTTP 404: Not Found" in summary.unknowns[0]
+
+    def _bad_json(**kw: object) -> subprocess.CompletedProcess[str]:
+        return _cp("not json")
+
+    monkeypatch.setattr(create_ops, "_api", _bad_json)
+    assert _check(fake, []).exit_code == 3
+
+
+def test_check_gate_unreadable_bypass_exits_3_and_wins_over_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _our_gate(rid=7)
+    del live["bypass_actors"]
+    live["enforcement"] = "evaluate"
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
+    assert summary.exit_code == 3
+    assert summary.drifts == ("enforcement expected 'active' got 'evaluate'",)
+    assert "  bypass_actors: (not returned by the API)" in lines
+    assert any(
+        line.startswith("UNKNOWN merge-gate ruleset: could not verify: bypass_actors")
+        for line in lines
+    )
+
+
+def test_check_gate_non_numeric_id_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([{"id": "x", "name": create_ops._gate_ruleset_name(PILOT)}])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    assert _check(fake, []).exit_code == 3
+
+
+def test_check_gate_rejects_pattern_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    with pytest.raises(ValueError, match="plain branch name"):
+        create_ops._check_gate_ruleset(
+            repo_dir=Path("."),
+            env={},
+            repo="acme/r",
+            branch="g?",
+            gate=ROOK,
+            out=lambda _l: None,
+        )
+    assert fake.reads == []
+
+
+def test_cli_check_gate_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", PILOT]
+    fake = _cli_remove_setup(monkeypatch, [_our_gate(rid=7)])
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert "PASS  merge-gate ruleset" in out and "found: True" in out
+
+    assert main([*argv, "--approvals", "2"]) == 1
+    assert "expected 2 got 1" in capsys.readouterr().out
+
+    fake.rulesets = []
+    assert main(argv) == 1
+    assert "found: False" in capsys.readouterr().out
+
+    fake.fail_list = "HTTP 502: Bad Gateway"
+    assert main(argv) == 3
+    out = capsys.readouterr().out
+    assert "could not verify: HTTP 502: Bad Gateway" in out
+    assert "checks unverified: 1" in out
+    assert fake.writes == []
+
+    assert main([*argv, "--approvals", "11"]) == 2
+    assert main(["check", "gate", "--repo", "acme/r", "--branch", "x*"]) == 2
+
+
+def test_cli_check_gate_auth_failure_exits_3(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(create_ops, "_ensure_tools", lambda: None)
+    monkeypatch.setattr(create_ops, "_build_env", lambda _d: {})
+
+    def _no_auth(_d: object, _e: object) -> None:
+        raise RuntimeError("Authenticate first")
+
+    monkeypatch.setattr(create_ops, "_ensure_gh_auth", _no_auth)
+    assert main(["check", "gate", "--repo", "acme/r", "--branch", PILOT]) == 3
+    assert "could not verify: Authenticate first" in capsys.readouterr().out

@@ -139,6 +139,11 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [
 # refs/heads/<branch> as its only target). Dry run prints the ruleset id; no match
 # exits 0 "nothing to remove"; a same-named ruleset with any other target is refused.
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove [--apply]
+# Read-only check of that branch's gate ruleset (only GETs; same name/target match and the
+# same payload + drift compare as apply gate). Prints enforcement, target refs, bypass_actors,
+# rook-approved integration_id and approval count. Exit 0 clean, 1 drift or no ruleset,
+# 3 could not verify (failed/unreadable read, or bypass_actors not returned).
+poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]

@@ -29,6 +29,7 @@ from .create_ops import (
     TemplatesCheckSummary,
     TemplatesSyncResult,
     apply_gate_ruleset,
+    check_gate_ruleset,
     remove_gate_ruleset,
     apply_repository_settings,
     check_repository_configs,
@@ -995,7 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_sub = check.add_subparsers(
         dest="check_command",
-        metavar="{rules,templates,settings,configs}",
+        metavar="{rules,templates,settings,configs,gate}",
         required=True,
     )
     check_rules = check_sub.add_parser(
@@ -1013,6 +1014,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target every repo in the local registry",
     )
     _add_gate_profile_args(check_rules)
+
+    check_gate_cmd = check_sub.add_parser(
+        "gate",
+        help=(
+            "Read-only: check the merge-gate ruleset on one branch (exit 0 clean, "
+            "1 drift or missing, 3 could not verify)"
+        ),
+    )
+    check_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    check_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the gate ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    check_gate_cmd.add_argument(
+        "--profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook)",
+    )
+    check_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Expected required approving review count (default: the profile's)",
+    )
 
     check_templates_cmd = check_sub.add_parser(
         "templates",
@@ -2848,6 +2877,38 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("  settings applied: True")
         return 1 if failures else 0
+
+    if ns.mode == "check" and ns.check_command == "gate":
+        try:
+            check_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert check_profile is not None
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        try:
+            gate_check = check_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=check_profile,
+                out=print,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except RuntimeError as exc:
+            print(f"UNKNOWN merge-gate ruleset: could not verify: {exc}")
+            return 3
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_check.repo}")
+        print(f"  branch: {gate_check.branch}")
+        print(f"  ruleset: {gate_check.ruleset_name}")
+        print(f"  found: {gate_check.found}")
+        print(f"  drift items: {len(gate_check.drifts)}")
+        if gate_check.unknowns:
+            print(f"  checks unverified: {len(gate_check.unknowns)}")
+        return gate_check.exit_code
 
     if ns.mode == "check" and ns.check_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
