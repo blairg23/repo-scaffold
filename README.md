@@ -240,6 +240,12 @@ Behavior:
 - checks Dependabot alerts and Dependabot security updates
 - checks private vulnerability reporting for public repos
 - returns non-zero when drift is found
+- never prints `PASS` for a check whose data could not be read: a 403 (for example
+  rulesets on a private personal repo without GitHub Pro), an unexpected 404, a network
+  error or a bad response prints `UNKNOWN <check>: could not verify: <reason>` instead
+- exit codes: `0` all checks pass, `1` drift found, `3` at least one check could not be
+  verified (wins over `1`, so CI never treats a partly unread repo as clean). The same
+  applies to the check half of `sync rules`
 
 If `--repo` is omitted, resolves from `GH_REPO` or `GITHUB_ORG` + `GITHUB_REPO` from env/`.env`.
 

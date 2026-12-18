@@ -4723,3 +4723,170 @@ def test_init_kind_app_is_default(tmp_path: Path) -> None:
     assert rc == 0
     assert (out_dir / "pyproject.toml").exists()
     assert not (out_dir / ".sops.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# #382: could-not-verify checks exit 3, never look clean
+# ---------------------------------------------------------------------------
+
+
+def _unverified_summary(repo: str) -> SettingsCheckSummary:
+    return SettingsCheckSummary(
+        repo=repo,
+        passed=7,
+        failed=0,
+        skipped=1,
+        drifts=(),
+        unverified=(
+            "managed default-branch ruleset: rulesets read failed: HTTP 403: "
+            "Upgrade to GitHub Pro or make this repository public to enable this "
+            "feature.",
+        ),
+    )
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_returns_3_when_a_check_could_not_be_verified(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+) -> None:
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return _unverified_summary(repo)
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    rc = main(["check", subcommand, "--repo", "acme/repo"])
+    assert rc == 3
+    stdout = capsys.readouterr().out
+    assert "checks unverified: 1" in stdout
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_unverified_wins_over_drift_exit_code(
+    monkeypatch: pytest.MonkeyPatch, subcommand: str
+) -> None:
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(
+            repo=repo,
+            passed=5,
+            failed=2,
+            skipped=1,
+            drifts=("a", "b"),
+            unverified=("legacy branch protection: HTTP 403: nope",),
+        )
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    assert main(["check", subcommand, "--repo", "acme/repo"]) == 3
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_returns_3_when_repo_metadata_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+) -> None:
+    from repo_scaffold.create_ops import CouldNotVerifyError
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        raise CouldNotVerifyError("repository metadata read failed: Not Found")
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    rc = main(["check", subcommand, "--repo", "acme/repo"])
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "could not verify acme/repo" in captured.err
+    assert "PASS" not in captured.out
+
+
+def test_check_clean_output_has_no_unverified_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(repo=repo, passed=8, failed=0, skipped=0, drifts=())
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    assert main(["check", "rules", "--repo", "acme/repo"]) == 0
+    assert "unverified" not in capsys.readouterr().out
+
+
+def test_sync_rules_returns_3_and_skips_apply_when_only_unverified(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_scaffold.registry_ops import RegistryEntry
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.list_registry",
+        lambda: [RegistryEntry(repo="acme/private", local_path="/local/private")],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return _unverified_summary(repo)
+
+    apply_called = False
+
+    def _fake_apply(**_kwargs):
+        nonlocal apply_called
+        apply_called = True
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+    monkeypatch.setattr("repo_scaffold.cli.apply_repository_settings", _fake_apply)
+
+    rc = main(["sync", "rules", "--all"])
+    assert rc == 3
+    assert apply_called is False
+    stdout = capsys.readouterr().out
+    assert "1 could not verify" in stdout
+    assert "could not be verified" in stdout
+
+
+def test_sync_rules_returns_3_after_apply_when_some_checks_unverified(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_scaffold.registry_ops import RegistryEntry
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.list_registry",
+        lambda: [RegistryEntry(repo="acme/drifted", local_path="/local/drifted")],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(
+            repo=repo,
+            passed=6,
+            failed=1,
+            skipped=0,
+            drifts=("merge settings: x",),
+            unverified=("dependabot alerts: HTTP 403: nope",),
+        )
+
+    applied: list[str] = []
+
+    def _fake_apply(*, repo_dir, repo, dry_run, out, warn, languages=None):
+        applied.append(repo)
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+    monkeypatch.setattr("repo_scaffold.cli.apply_repository_settings", _fake_apply)
+
+    rc = main(["sync", "rules", "--all", "--yes"])
+    assert rc == 3
+    assert applied == ["acme/drifted"]
+    assert "checks unverified: 1" in capsys.readouterr().out

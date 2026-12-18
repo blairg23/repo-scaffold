@@ -38,6 +38,13 @@ class SettingsCheckSummary:
     failed: int
     skipped: int
     drifts: tuple[str, ...]
+    # Checks whose data could not be read (403/404/network/bad JSON). They are
+    # neither PASS nor DRIFT: callers must treat them as "could not verify" (#382).
+    unverified: tuple[str, ...] = ()
+
+
+class CouldNotVerifyError(RuntimeError):
+    """A read a check depends on failed, so the check result is unknown (#382)."""
 
 
 @dataclass(frozen=True)
@@ -433,6 +440,29 @@ def _api(
     return _github_rest(method, endpoint, token, data)
 
 
+def _read_failure_reason(cp: subprocess.CompletedProcess[str], *, fallback: str) -> str:
+    """Turn a failed API read into a short, human-readable reason.
+
+    GitHub error bodies are JSON with a ``message`` field (for example "Upgrade to
+    GitHub Pro or make this repository public to enable this feature."); surface
+    that instead of the raw body, prefixed with the HTTP status when known.
+    """
+    raw = (cp.stderr or cp.stdout or "").strip()
+    message = raw
+    try:
+        payload = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        api_message = payload.get("message")
+        if isinstance(api_message, str) and api_message.strip():
+            message = api_message.strip()
+    message = message or fallback
+    if cp.returncode >= 100:
+        return f"HTTP {cp.returncode}: {message}"
+    return message
+
+
 def _load_json(text: str, *, error_message: str) -> object:
     try:
         return json.loads(text)
@@ -465,13 +495,19 @@ def _list_repo_rulesets(
         endpoint=f"/repos/{repo}/rulesets?includes_parents=false&targets=branch",
     )
     if cp.returncode != 0:
-        raise RuntimeError(cp.stderr.strip() or f"Failed listing rulesets for {repo}.")
-    payload = _load_json(
-        cp.stdout,
-        error_message=f"Unexpected rulesets response for {repo}.",
-    )
+        raise CouldNotVerifyError(
+            "rulesets read failed: "
+            + _read_failure_reason(cp, fallback=f"Failed listing rulesets for {repo}.")
+        )
+    try:
+        payload = _load_json(
+            cp.stdout,
+            error_message=f"Unexpected rulesets response for {repo}.",
+        )
+    except RuntimeError as exc:
+        raise CouldNotVerifyError(str(exc)) from exc
     if not isinstance(payload, list):
-        raise RuntimeError(f"Unexpected rulesets response for {repo}.")
+        raise CouldNotVerifyError(f"Unexpected rulesets response for {repo}.")
     return [item for item in payload if isinstance(item, dict)]
 
 
@@ -485,15 +521,23 @@ def _get_repo_ruleset(
         endpoint=f"/repos/{repo}/rulesets/{ruleset_id}",
     )
     if cp.returncode != 0:
-        raise RuntimeError(
-            cp.stderr.strip() or f"Failed loading ruleset {ruleset_id} for {repo}."
+        raise CouldNotVerifyError(
+            f"ruleset {ruleset_id} read failed: "
+            + _read_failure_reason(
+                cp, fallback=f"Failed loading ruleset {ruleset_id} for {repo}."
+            )
         )
-    payload = _load_json(
-        cp.stdout,
-        error_message=f"Unexpected ruleset response for {repo}#{ruleset_id}.",
-    )
+    try:
+        payload = _load_json(
+            cp.stdout,
+            error_message=f"Unexpected ruleset response for {repo}#{ruleset_id}.",
+        )
+    except RuntimeError as exc:
+        raise CouldNotVerifyError(str(exc)) from exc
     if not isinstance(payload, dict):
-        raise RuntimeError(f"Unexpected ruleset response for {repo}#{ruleset_id}.")
+        raise CouldNotVerifyError(
+            f"Unexpected ruleset response for {repo}#{ruleset_id}."
+        )
     return payload
 
 
@@ -2064,9 +2108,12 @@ def _legacy_branch_protection_exists(
     if any(marker in message for marker in not_found_markers):
         return False
 
-    raise RuntimeError(
-        cp.stderr.strip()
-        or f"Failed checking legacy branch protection on {default_branch}."
+    raise CouldNotVerifyError(
+        "branch protection read failed: "
+        + _read_failure_reason(
+            cp,
+            fallback=f"Failed checking legacy branch protection on {default_branch}.",
+        )
     )
 
 
@@ -2080,7 +2127,14 @@ def _optional_endpoint_feature_enabled(
     if cp.returncode == 0:
         return True, "enabled"
     message = cp.stderr.strip() or cp.stdout.strip() or "unknown error"
-    return False, message
+    if cp.returncode == 404:
+        # These endpoints answer 404 when the feature is off (or the file is
+        # absent), so a 404 is a real "not enabled" answer, not a failed read.
+        return False, message
+    # 403, 5xx, network errors: we do not know whether the feature is on (#382).
+    raise CouldNotVerifyError(
+        _read_failure_reason(cp, fallback=f"Failed reading {endpoint}.")
+    )
 
 
 def _security_feature_status(
@@ -2832,7 +2886,11 @@ def _check_settings(
     gate: GateProfile | None = None,
 ) -> SettingsCheckSummary:
     out(f"check repository settings: {repo}")
-    repo_info = _get_repo_info(repo_dir=repo_dir, env=env, repo=repo)
+    try:
+        repo_info = _get_repo_info(repo_dir=repo_dir, env=env, repo=repo)
+    except RuntimeError as exc:
+        # Every check below depends on the repository metadata: none can pass.
+        raise CouldNotVerifyError(f"repository metadata read failed: {exc}") from exc
     default_branch = str(repo_info.get("default_branch") or "main")
     visibility = str(repo_info.get("visibility") or "")
 
@@ -2840,6 +2898,17 @@ def _check_settings(
     failed = 0
     skipped = 0
     drifts: list[str] = []
+    unverified: list[str] = []
+
+    def _record_pass(label: str) -> None:
+        nonlocal passed
+        passed += 1
+        out(f"PASS  {label}")
+
+    def _record_unknown(label: str, reason: str) -> None:
+        # Never PASS on data we could not read (#382).
+        unverified.append(f"{label}: {reason}")
+        out(f"UNKNOWN {label}: could not verify: {reason}")
 
     expected_repo_settings = json.loads(_repo_patch_payload())
     merge_drifts: list[str] = []
@@ -2853,67 +2922,69 @@ def _check_settings(
             drifts.append(f"merge settings: {detail}")
             out(f"DRIFT merge settings: {detail}")
     else:
-        passed += 1
-        out("PASS  merge settings")
+        _record_pass("merge settings")
 
-    rulesets = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
-    detailed_rulesets: list[dict[str, object]] = []
-    for ruleset in rulesets:
-        # The list endpoint never includes bypass_actors, so a gate check
-        # always loads the full ruleset.
-        if _is_managed_ruleset_name(ruleset.get("name")) and (
-            not isinstance(ruleset.get("conditions"), dict)
-            or not isinstance(ruleset.get("rules"), list)
-            or (gate is not None and "bypass_actors" not in ruleset)
-        ):
-            ruleset_id = ruleset.get("id")
-            if isinstance(ruleset_id, int):
-                detailed_rulesets.append(
-                    _get_repo_ruleset(
-                        repo_dir=repo_dir,
-                        env=env,
-                        repo=repo,
-                        ruleset_id=ruleset_id,
+    ruleset_label = "managed default-branch ruleset"
+    try:
+        rulesets = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
+        detailed_rulesets: list[dict[str, object]] = []
+        for ruleset in rulesets:
+            # The list endpoint never includes bypass_actors, so a gate check
+            # always loads the full ruleset.
+            if _is_managed_ruleset_name(ruleset.get("name")) and (
+                not isinstance(ruleset.get("conditions"), dict)
+                or not isinstance(ruleset.get("rules"), list)
+                or (gate is not None and "bypass_actors" not in ruleset)
+            ):
+                ruleset_id = ruleset.get("id")
+                if isinstance(ruleset_id, int):
+                    detailed_rulesets.append(
+                        _get_repo_ruleset(
+                            repo_dir=repo_dir,
+                            env=env,
+                            repo=repo,
+                            ruleset_id=ruleset_id,
+                        )
                     )
-                )
-                continue
-        detailed_rulesets.append(ruleset)
-
-    ruleset_drifts = _compare_ruleset_against_baseline(
-        detailed_rulesets,
-        default_branch=default_branch,
-        languages=languages,
-        gate=gate,
-    )
-    if ruleset_drifts:
-        failed += 1
-        for detail in ruleset_drifts:
-            drifts.append(f"managed default-branch ruleset: {detail}")
-            if _is_unknown_detail(detail):
-                out(
-                    "UNKNOWN managed default-branch ruleset: "
-                    f"{detail[len(_UNKNOWN_PREFIX):]}"
-                )
-            else:
-                out(f"DRIFT managed default-branch ruleset: {detail}")
+                    continue
+            detailed_rulesets.append(ruleset)
+    except RuntimeError as exc:
+        _record_unknown(ruleset_label, str(exc))
     else:
-        passed += 1
-        out("PASS  managed default-branch ruleset")
+        ruleset_drifts = _compare_ruleset_against_baseline(
+            detailed_rulesets,
+            default_branch=default_branch,
+            languages=languages,
+            gate=gate,
+        )
+        if ruleset_drifts:
+            failed += 1
+            for detail in ruleset_drifts:
+                drifts.append(f"{ruleset_label}: {detail}")
+                if _is_unknown_detail(detail):
+                    out(f"UNKNOWN {ruleset_label}: {detail[len(_UNKNOWN_PREFIX):]}")
+                else:
+                    out(f"DRIFT {ruleset_label}: {detail}")
+        else:
+            _record_pass(ruleset_label)
 
-    legacy_protection_exists = _legacy_branch_protection_exists(
-        repo_dir=repo_dir,
-        env=env,
-        repo=repo,
-        default_branch=default_branch,
-    )
-    if legacy_protection_exists:
-        failed += 1
-        detail = f"legacy branch protection still present on {default_branch}"
-        drifts.append(detail)
-        out(f"DRIFT legacy branch protection: still present on {default_branch}")
+    try:
+        legacy_protection_exists = _legacy_branch_protection_exists(
+            repo_dir=repo_dir,
+            env=env,
+            repo=repo,
+            default_branch=default_branch,
+        )
+    except RuntimeError as exc:
+        _record_unknown("legacy branch protection", str(exc))
     else:
-        passed += 1
-        out("PASS  legacy branch protection cleared")
+        if legacy_protection_exists:
+            failed += 1
+            detail = f"legacy branch protection still present on {default_branch}"
+            drifts.append(detail)
+            out(f"DRIFT legacy branch protection: still present on {default_branch}")
+        else:
+            _record_pass("legacy branch protection cleared")
 
     for label, feature_key in (
         ("secret scanning", "secret_scanning"),
@@ -2921,8 +2992,7 @@ def _check_settings(
     ):
         status = _security_feature_status(repo_info, feature_key)
         if status == "enabled":
-            passed += 1
-            out(f"PASS  {label}")
+            _record_pass(label)
         else:
             failed += 1
             detail = f"{label} expected 'enabled' got {status!r}"
@@ -2933,14 +3003,17 @@ def _check_settings(
         ("dependabot alerts", "/repos/{repo}/vulnerability-alerts"),
         ("dependabot security updates", "/repos/{repo}/automated-security-fixes"),
     ):
-        enabled, detail = _optional_endpoint_feature_enabled(
-            repo_dir=repo_dir,
-            env=env,
-            endpoint=endpoint.format(repo=repo),
-        )
+        try:
+            enabled, detail = _optional_endpoint_feature_enabled(
+                repo_dir=repo_dir,
+                env=env,
+                endpoint=endpoint.format(repo=repo),
+            )
+        except RuntimeError as exc:
+            _record_unknown(label, str(exc))
+            continue
         if enabled:
-            passed += 1
-            out(f"PASS  {label}")
+            _record_pass(label)
         else:
             failed += 1
             drift = f"{label} expected enabled got {detail}"
@@ -2948,38 +3021,46 @@ def _check_settings(
             out(f"DRIFT {label}: {detail}")
 
     if visibility == "public":
-        enabled, detail = _optional_endpoint_feature_enabled(
-            repo_dir=repo_dir,
-            env=env,
-            endpoint=f"/repos/{repo}/private-vulnerability-reporting",
-        )
-        if enabled:
-            passed += 1
-            out("PASS  private vulnerability reporting")
+        label = "private vulnerability reporting"
+        try:
+            enabled, detail = _optional_endpoint_feature_enabled(
+                repo_dir=repo_dir,
+                env=env,
+                endpoint=f"/repos/{repo}/private-vulnerability-reporting",
+            )
+        except RuntimeError as exc:
+            _record_unknown(label, str(exc))
         else:
-            failed += 1
-            drift = f"private vulnerability reporting expected enabled got {detail}"
-            drifts.append(drift)
-            out(f"DRIFT private vulnerability reporting: {detail}")
+            if enabled:
+                _record_pass(label)
+            else:
+                failed += 1
+                drift = f"{label} expected enabled got {detail}"
+                drifts.append(drift)
+                out(f"DRIFT {label}: {detail}")
     else:
         skipped += 1
         out("SKIP  private vulnerability reporting (repo is not public)")
 
     # Dependabot malware alerts have no separate REST endpoint -- they are bundled
     # with Dependabot alerts (checked above via /vulnerability-alerts).
-    enabled, _ = _optional_endpoint_feature_enabled(
-        repo_dir=repo_dir,
-        env=env,
-        endpoint=f"/repos/{repo}/contents/{_DEPENDABOT_YML_PATH}",
-    )
-    if enabled:
-        passed += 1
-        out("PASS  dependabot version updates")
+    label = "dependabot version updates"
+    try:
+        enabled, _ = _optional_endpoint_feature_enabled(
+            repo_dir=repo_dir,
+            env=env,
+            endpoint=f"/repos/{repo}/contents/{_DEPENDABOT_YML_PATH}",
+        )
+    except RuntimeError as exc:
+        _record_unknown(label, str(exc))
     else:
-        failed += 1
-        drift = f"dependabot version updates: {_DEPENDABOT_YML_PATH} not configured"
-        drifts.append(drift)
-        out(f"DRIFT dependabot version updates: {_DEPENDABOT_YML_PATH} not configured")
+        if enabled:
+            _record_pass(label)
+        else:
+            failed += 1
+            drift = f"{label}: {_DEPENDABOT_YML_PATH} not configured"
+            drifts.append(drift)
+            out(f"DRIFT {label}: {_DEPENDABOT_YML_PATH} not configured")
 
     return SettingsCheckSummary(
         repo=repo,
@@ -2987,6 +3068,7 @@ def _check_settings(
         failed=failed,
         skipped=skipped,
         drifts=tuple(drifts),
+        unverified=tuple(unverified),
     )
 
 
