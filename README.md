@@ -239,6 +239,10 @@ Behavior:
 - checks secret scanning and push protection
 - checks Dependabot alerts and Dependabot security updates
 - checks private vulnerability reporting for public repos
+- reads the `enabled` field for Dependabot security updates and private vulnerability
+  reporting: GitHub answers `200` for both whether the feature is on or off, so `true`
+  passes, `false` is drift, and a missing or non-boolean field is `UNKNOWN … could not
+  verify`. Dependabot alerts use the status code (`204` on, `404` off)
 - returns non-zero when drift is found
 - never prints `PASS` for a check whose data could not be read: a 403 (for example
   rulesets on a private personal repo without GitHub Pro), an unexpected 404, a network

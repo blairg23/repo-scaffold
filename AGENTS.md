@@ -367,6 +367,10 @@ poetry run repo-scaffold apply ci --path . --languages go,gin,python,react
 poetry run repo-scaffold apply templates --path . --name NAME --owner OWNER
 
 # Check branch protection rules
+# Security features are read from GitHub's answer, never assumed from a 200:
+# automated-security-fixes and private-vulnerability-reporting answer 200 either way,
+# so their "enabled" field decides (true = PASS, false = DRIFT, missing/non-bool =
+# UNKNOWN could not verify, exit 3). vulnerability-alerts is 204 = on, 404 = off.
 poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK

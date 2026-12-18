@@ -2171,10 +2171,21 @@ def _optional_endpoint_feature_enabled(
     repo_dir: Path,
     env: dict[str, str],
     endpoint: str,
+    body_field: str | None = None,
 ) -> tuple[bool, str]:
+    """Read an on/off security feature endpoint.
+
+    With ``body_field`` unset, the status code is the answer (200/204 = on,
+    404 = off). Some endpoints (automated-security-fixes,
+    private-vulnerability-reporting) answer 200 either way and put the state in
+    the body, e.g. ``{"enabled": false}``; pass ``body_field="enabled"`` for those
+    so a 200 is never read as "on" by itself (#387).
+    """
     cp = _api(repo_dir=repo_dir, env=env, method="GET", endpoint=endpoint)
     if cp.returncode == 0:
-        return True, "enabled"
+        if body_field is None:
+            return True, "enabled"
+        return _enabled_from_body(cp.stdout, endpoint=endpoint, field=body_field)
     message = cp.stderr.strip() or cp.stdout.strip() or "unknown error"
     if cp.returncode == 404:
         # These endpoints answer 404 when the feature is off (or the file is
@@ -2184,6 +2195,22 @@ def _optional_endpoint_feature_enabled(
     raise CouldNotVerifyError(
         _read_failure_reason(cp, fallback=f"Failed reading {endpoint}.")
     )
+
+
+def _enabled_from_body(text: str, *, endpoint: str, field: str) -> tuple[bool, str]:
+    """Read a boolean ``field`` from a 200 body; anything else is unverifiable."""
+    try:
+        payload = json.loads(text) if text.strip() else None
+    except json.JSONDecodeError:
+        payload = None
+    value = payload.get(field) if isinstance(payload, dict) else None
+    if not isinstance(value, bool):
+        raise CouldNotVerifyError(
+            f"{endpoint} returned 200 without a boolean {field!r} field"
+        )
+    if value:
+        return True, "enabled"
+    return False, f"{field}: false"
 
 
 def _security_feature_status(
@@ -3048,15 +3075,22 @@ def _check_settings(
             drifts.append(detail)
             out(f"DRIFT {label}: expected 'enabled' got {status!r}")
 
-    for label, endpoint in (
-        ("dependabot alerts", "/repos/{repo}/vulnerability-alerts"),
-        ("dependabot security updates", "/repos/{repo}/automated-security-fixes"),
+    # vulnerability-alerts answers 204/404 with no body; automated-security-fixes
+    # answers 200 either way, with the state in "enabled" (#387).
+    for label, endpoint, body_field in (
+        ("dependabot alerts", "/repos/{repo}/vulnerability-alerts", None),
+        (
+            "dependabot security updates",
+            "/repos/{repo}/automated-security-fixes",
+            "enabled",
+        ),
     ):
         try:
             enabled, detail = _optional_endpoint_feature_enabled(
                 repo_dir=repo_dir,
                 env=env,
                 endpoint=endpoint.format(repo=repo),
+                body_field=body_field,
             )
         except RuntimeError as exc:
             _record_unknown(label, str(exc))
@@ -3076,6 +3110,7 @@ def _check_settings(
                 repo_dir=repo_dir,
                 env=env,
                 endpoint=f"/repos/{repo}/private-vulnerability-reporting",
+                body_field="enabled",
             )
         except RuntimeError as exc:
             _record_unknown(label, str(exc))

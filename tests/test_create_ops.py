@@ -3520,6 +3520,13 @@ def _clean_repo_info(visibility: str = "private") -> dict[str, object]:
     }
 
 
+# Endpoints that answer 200 either way and carry the state in "enabled" (#387).
+_ENABLED_BODY_ENDPOINTS = (
+    "/automated-security-fixes",
+    "/private-vulnerability-reporting",
+)
+
+
 def _install_fake_api(
     monkeypatch: pytest.MonkeyPatch,
     overrides: dict[str, subprocess.CompletedProcess[str]],
@@ -3542,6 +3549,8 @@ def _install_fake_api(
             return _api_ok([ruleset])
         if "/protection" in endpoint:
             return _api_error(404, "Branch not protected")
+        if endpoint.endswith(_ENABLED_BODY_ENDPOINTS):
+            return _api_ok({"enabled": True})
         return _api_ok({})
 
     monkeypatch.setattr(create_ops, "_api", _fake_api)
@@ -3750,3 +3759,110 @@ def test_legacy_protection_bare_not_found_is_unverified(
             create_ops._legacy_branch_protection_exists(**kwargs)  # type: ignore[arg-type]
     else:
         assert create_ops._legacy_branch_protection_exists(**kwargs) is expected  # type: ignore[arg-type]
+
+
+# --- #387: 200 is not "on" for endpoints that report state in the body ---
+
+_BODY_CHECKS = [
+    ("/repos/acme/repo/automated-security-fixes", "dependabot security updates"),
+    (
+        "/repos/acme/repo/private-vulnerability-reporting",
+        "private vulnerability reporting",
+    ),
+]
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+def test_check_settings_200_enabled_false_is_drift_not_pass(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str
+) -> None:
+    lines: list[str] = []
+    # Real o14y answer, 2026-12-18: HTTP 200 {"enabled": false, "paused": false}.
+    _install_fake_api(
+        monkeypatch,
+        {endpoint: _api_ok({"enabled": False, "paused": False})},
+        visibility="public",
+    )
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" not in lines
+    assert f"DRIFT {label}: enabled: false" in lines
+    assert summary.failed == 1
+    assert summary.unverified == ()
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"paused": False}, {"enabled": "false"}, {"enabled": None}, None, "<html>"],
+    ids=["empty", "no-field", "string", "null", "no-body", "not-json"],
+)
+def test_check_settings_200_without_enabled_field_is_could_not_verify(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str, body: object
+) -> None:
+    lines: list[str] = []
+    response = (
+        subprocess.CompletedProcess(args=[], returncode=0, stdout=body, stderr="")
+        if isinstance(body, str)
+        else _api_ok(body)
+    )
+    _install_fake_api(monkeypatch, {endpoint: response}, visibility="public")
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" not in lines
+    assert (
+        f"UNKNOWN {label}: could not verify: "
+        f"{endpoint} returned 200 without a boolean 'enabled' field"
+    ) in lines
+    assert summary.failed == 0
+    assert len(summary.unverified) == 1
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+def test_check_settings_200_enabled_true_passes(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch, {endpoint: _api_ok({"enabled": True})}, visibility="public"
+    )
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" in lines
+    assert summary.failed == 0
+    assert summary.unverified == ()
+
+
+def test_status_code_endpoints_still_pass_on_empty_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # vulnerability-alerts (204) and the dependabot.yml contents read carry
+    # their answer in the status code, not an "enabled" field.
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/vulnerability-alerts": _api_ok(),
+            "/repos/acme/repo/contents/": _api_ok({"name": "dependabot.yml"}),
+        },
+    )
+
+    _run_check(lines)
+
+    assert "PASS  dependabot alerts" in lines
+    assert "PASS  dependabot version updates" in lines
+
+
+def test_enabled_from_body_unit() -> None:
+    ep = "/repos/acme/repo/x"
+    assert create_ops._enabled_from_body(
+        '{"enabled": true}', endpoint=ep, field="enabled"
+    ) == (True, "enabled")
+    assert create_ops._enabled_from_body(
+        '{"enabled": false}', endpoint=ep, field="enabled"
+    ) == (False, "enabled: false")
+    with pytest.raises(create_ops.CouldNotVerifyError, match="could not|without"):
+        create_ops._enabled_from_body("", endpoint=ep, field="enabled")
