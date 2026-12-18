@@ -2229,6 +2229,99 @@ def pr_request_reviewer(
     )
 
 
+# ---------------------------------------------------------------------------
+# Commit statuses (#381). A commit status is NOT a check run: a required check
+# pinned to an App's integration_id ignores statuses, whoever posts them.
+# ---------------------------------------------------------------------------
+
+COMMIT_STATUS_STATES: tuple[str, ...] = ("success", "failure", "pending", "error")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHORT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,39}$")
+
+
+def is_full_sha(value: str) -> bool:
+    return bool(_FULL_SHA_RE.match(value))
+
+
+def is_short_sha(value: str) -> bool:
+    return bool(_SHORT_SHA_RE.match(value))
+
+
+def commit_status_payload(
+    state: str,
+    context: str,
+    description: str | None = None,
+    target_url: str | None = None,
+) -> dict[str, str]:
+    """Build the JSON body for POST /repos/{repo}/statuses/{sha}."""
+    if state not in COMMIT_STATUS_STATES:
+        raise ValueError(
+            f"state must be one of {', '.join(COMMIT_STATUS_STATES)}, got {state!r}"
+        )
+    if not context.strip():
+        raise ValueError("context must not be empty")
+    payload = {"state": state, "context": context}
+    if description is not None:
+        payload["description"] = description
+    if target_url is not None:
+        payload["target_url"] = target_url
+    return payload
+
+
+def commit_status_endpoint(repo: str, sha: str) -> str:
+    return f"/repos/{repo}/statuses/{sha}"
+
+
+def commit_resolve_sha(
+    repo: str, ref: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """GET /repos/{repo}/commits/{ref}; stdout is the full 40-char SHA."""
+    encoded = urllib.parse.quote(ref, safe="")
+    cp = rest("GET", f"/repos/{repo}/commits/{encoded}", token)
+    if cp.returncode != 0:
+        return cp
+    try:
+        sha = json.loads(cp.stdout).get("sha")
+    except (json.JSONDecodeError, AttributeError):
+        sha = None
+    if not isinstance(sha, str) or not is_full_sha(sha):
+        return _err(f"Unexpected commit response for {ref!r} in {repo}.")
+    return _ok(sha.lower())
+
+
+def commit_status_create(
+    repo: str, sha: str, token: str, payload: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """POST a commit status. Statuses never satisfy an App-pinned check."""
+    return rest("POST", commit_status_endpoint(repo, sha), token, payload)
+
+
+def http_error_reason(cp: subprocess.CompletedProcess[str], fallback: str) -> str:
+    """One-line reason for a failed rest() call: 'HTTP 422: message'."""
+    raw = (cp.stderr or cp.stdout or "").strip()
+    message = raw
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+        message = parsed["message"]
+        errors = parsed.get("errors")
+        if isinstance(errors, list):
+            details = [
+                str(e.get("message") or e.get("code") or "")
+                for e in errors
+                if isinstance(e, dict)
+            ]
+            details = [d for d in details if d]
+            if details:
+                message = f"{message} ({'; '.join(details)})"
+    message = " ".join(message.split()) or fallback
+    if cp.returncode > 1:
+        return f"HTTP {cp.returncode}: {message}"
+    return message
+
+
 def token_from_repo(repo_dir: Path) -> str | None:
     """Try to resolve a GH token from the repo .env and environment."""
     env = dict(os.environ)

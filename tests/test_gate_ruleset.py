@@ -134,7 +134,28 @@ def test_gate_ruleset_payload_targets_only_the_given_branch() -> None:
     assert not create_ops._is_managed_ruleset_name(payload["name"])
 
 
-@pytest.mark.parametrize("branch", ["", "refs/heads/main", "release/*"])
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "",
+        "refs/heads/main",
+        "release/*",
+        "release/**",
+        "rel?ase",
+        "[mb]ain",
+        "~DEFAULT_BRANCH",
+        "~ALL",
+        "a..b",
+        "-x",
+        "/x",
+        "x/",
+        "has space",
+        "a:b",
+        "a^b",
+        "a\\b",
+        "a@{1}",
+    ],
+)
 def test_gate_ruleset_payload_rejects_non_plain_branch(branch: str) -> None:
     with pytest.raises(RuntimeError, match="plain branch name"):
         create_ops._gate_ruleset_payload(branch=branch, gate=ROOK)
@@ -212,6 +233,8 @@ class FakeGitHub:
         self.writes: list[tuple[str, str, dict[str, object]]] = []
         self.fail_list: str | None = None
         self.fail_write: str | None = None
+        self.default_branch = "main"
+        self.reads: list[str] = []
 
     def __call__(
         self,
@@ -222,6 +245,10 @@ class FakeGitHub:
         endpoint: str,
         stdin_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        if method == "GET":
+            self.reads.append(endpoint)
+        if method == "GET" and "/rulesets" not in endpoint:
+            return _cp({"full_name": "acme/r", "default_branch": self.default_branch})
         if method == "GET" and "/rulesets?" in endpoint:
             if self.fail_list:
                 return _cp(rc=1, stderr=self.fail_list)
@@ -310,6 +337,8 @@ def test_sync_gate_ruleset_dry_run_never_writes(
 
 def test_sync_gate_ruleset_missing_id_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake(**kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "/rulesets" not in str(kwargs["endpoint"]):
+            return _cp({"default_branch": "main"})
         return _cp([{"name": "merge-gate gate-pilot/base (managed by repo-scaffold)"}])
 
     monkeypatch.setattr(create_ops, "_api", fake)
@@ -622,3 +651,80 @@ def test_cli_check_rules_gate_passes_profile(monkeypatch: pytest.MonkeyPatch) ->
     assert calls[-1]["gate"] == ROOK
     assert main(["check", "rules", "--repo", "acme/r"]) == 0
     assert "gate" not in calls[-1]
+
+
+# --- apply gate never touches the default branch ---------------------------
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sync_gate_ruleset_refuses_default_branch(
+    monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    fake = FakeGitHub()
+    fake.default_branch = "gate-pilot/base"
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    with pytest.raises(RuntimeError, match="is the default branch of acme/r"):
+        _sync(fake, dry_run=dry_run, lines=lines)
+    assert fake.writes == []
+    assert lines == []
+    # refused before any ruleset was listed or read
+    assert all("/rulesets" not in e for e in fake.reads)
+
+
+def test_sync_gate_ruleset_never_writes_default_branch_ruleset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default_rs = {
+        "id": 1,
+        "name": "default-branch (managed by repo-scaffold)",
+        "target": "branch",
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "rules": [],
+    }
+    fake = FakeGitHub([default_rs])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    _sync(fake, dry_run=False, lines=[])
+    assert [(m, e) for m, e, _ in fake.writes] == [("POST", "/repos/acme/r/rulesets")]
+    body = fake.writes[0][2]
+    assert body["conditions"] == {
+        "ref_name": {"include": ["refs/heads/gate-pilot/base"], "exclude": []}
+    }
+    assert "/repos/acme/r/rulesets/1" not in fake.reads
+
+
+def test_sync_gate_ruleset_repo_lookup_error_is_one_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake(**kwargs: object) -> subprocess.CompletedProcess[str]:
+        return _cp(rc=404, stderr='{"message":"Not Found","status":"404"}')
+
+    monkeypatch.setattr(create_ops, "_api", fake)
+    with pytest.raises(RuntimeError, match="Not Found"):
+        _sync(FakeGitHub(), dry_run=True, lines=[])
+
+
+def test_sync_gate_ruleset_missing_default_branch_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake(**kwargs: object) -> subprocess.CompletedProcess[str]:
+        return _cp({"full_name": "acme/r"})
+
+    monkeypatch.setattr(create_ops, "_api", fake)
+    with pytest.raises(RuntimeError, match="Cannot read the default branch"):
+        _sync(FakeGitHub(), dry_run=True, lines=[])
+
+
+def test_cli_apply_gate_default_branch_refusal_exits_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(create_ops, "_ensure_tools", lambda: None)
+    monkeypatch.setattr(create_ops, "_build_env", lambda _d: {"GH_TOKEN": "x"})
+    monkeypatch.setattr(create_ops, "_ensure_gh_auth", lambda _d, _e: None)
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    rc = main(["apply", "gate", "--repo", "acme/r", "--branch", "main", "--apply"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "'main' is the default branch of acme/r" in err
+    assert fake.writes == []

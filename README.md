@@ -260,7 +260,7 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --apply
 ```
 
-`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Without `--gate`, `apply rules` and `check rules` behave exactly as before. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
+`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It targets exactly `refs/heads/<branch>`: it refuses the repo's default branch (use `apply rules --gate` there), patterns (`* ? [ ]`), `~DEFAULT_BRANCH`/`~ALL` and `refs/` prefixes, and never edits any other ruleset. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Without `--gate`, `apply rules` and `check rules` behave exactly as before. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
 
 ### `project`
 
@@ -341,7 +341,10 @@ poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run]
 ```
+
+`pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked.
 
 ---
 

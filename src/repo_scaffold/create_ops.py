@@ -601,13 +601,42 @@ def _rulesets_api_error(err: str, fallback: str) -> RuntimeError:
     return RuntimeError(err.strip() or fallback)
 
 
+# Ruleset ref_name patterns use fnmatch (* ? [ ]) and the ~DEFAULT_BRANCH /
+# ~ALL tokens; git branch names may not contain these or ^ : \ or spaces, so
+# rejecting them keeps the gate ruleset on exactly one literal branch.
+_NON_PLAIN_BRANCH_CHARS = frozenset("*?[]~^:\\ \t")
+
+
+def _is_plain_branch_name(branch: str) -> bool:
+    if not branch or branch.startswith(("refs/", "-", "/")) or branch.endswith("/"):
+        return False
+    if ".." in branch or "//" in branch or "@{" in branch:
+        return False
+    return not any(ch in _NON_PLAIN_BRANCH_CHARS for ch in branch)
+
+
+def _refuse_default_branch(
+    *, repo_dir: Path, env: dict[str, str], repo: str, branch: str
+) -> None:
+    """apply gate never targets the default branch; that is apply rules --gate."""
+    info = _get_repo_info(repo_dir=repo_dir, env=env, repo=repo)
+    default_branch = info.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch:
+        raise RuntimeError(f"Cannot read the default branch of {repo}.")
+    if branch == default_branch:
+        raise RuntimeError(
+            f"--branch {branch!r} is the default branch of {repo}; apply gate only "
+            "targets a non-default branch (use apply rules --gate for the default)."
+        )
+
+
 def _gate_ruleset_payload(*, branch: str, gate: GateProfile) -> dict[str, object]:
     """Ruleset that gates merges into one branch: reviews + pinned checks only.
 
     Targets ``refs/heads/<branch>`` so a pilot branch can be gated without
     touching the default-branch ruleset.
     """
-    if not branch or branch.startswith("refs/") or "*" in branch:
+    if not _is_plain_branch_name(branch):
         raise RuntimeError(f"--branch must be a plain branch name, got {branch!r}.")
     return {
         "name": _gate_ruleset_name(branch),
@@ -770,6 +799,10 @@ def _sync_gate_ruleset(
     desired = _gate_ruleset_payload(branch=branch, gate=gate)
     name = str(desired["name"])
     prefix = "[dry-run] " if dry_run else ""
+    try:
+        _refuse_default_branch(repo_dir=repo_dir, env=env, repo=repo, branch=branch)
+    except RuntimeError as exc:
+        raise _rulesets_api_error(str(exc), f"Failed loading repository: {repo}")
 
     existing = _find_ruleset_by_name(repo_dir=repo_dir, env=env, repo=repo, name=name)
     if existing is None:

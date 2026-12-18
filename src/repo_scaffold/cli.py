@@ -75,6 +75,14 @@ from .github_api import (
     label_create,
     label_delete,
     label_list,
+    COMMIT_STATUS_STATES,
+    commit_resolve_sha,
+    commit_status_create,
+    commit_status_endpoint,
+    commit_status_payload,
+    http_error_reason,
+    is_full_sha,
+    is_short_sha,
     pr_annotations,
     pr_check_sop,
     pr_checks,
@@ -538,6 +546,79 @@ def _resolve_body(body: str | None, body_file: str | None) -> str | None:
                 f"error: --body-file {body_file!r} is not valid UTF-8: {exc}"
             ) from exc
     return body
+
+
+_STATUS_NOT_CHECK_NOTE = (
+    "note: a commit status is not a check run; a required check pinned to an "
+    "App integration_id ignores it."
+)
+
+
+def _pr_status(ns: argparse.Namespace, repo: str, token: str) -> int:
+    """rs pr status: POST /repos/{repo}/statuses/{sha} (#381 gate pilot)."""
+    import json as _json
+
+    try:
+        payload = commit_status_payload(
+            ns.state, ns.context, ns.description, ns.target_url
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    sha = ns.sha.strip()
+    if is_full_sha(sha):
+        sha = sha.lower()
+    elif not is_short_sha(sha):
+        print(
+            "error: --sha must be 40 hex characters (or a short hex SHA of 4-39 "
+            f"characters), got {ns.sha!r}",
+            file=sys.stderr,
+        )
+        return 2
+    elif ns.dry_run:
+        print(
+            f"[dry-run] short SHA {sha!r} not resolved (dry-run sends nothing); "
+            "pass the full 40-char SHA for the exact path",
+            file=sys.stderr,
+        )
+    else:
+        resolved = commit_resolve_sha(repo, sha, token)
+        if resolved.returncode != 0:
+            reason = http_error_reason(resolved, f"cannot resolve SHA {sha!r}")
+            print(f"error: resolving {sha!r}: {reason}", file=sys.stderr)
+            return 1
+        print(f"Resolved {sha} -> {resolved.stdout}")
+        sha = resolved.stdout
+
+    endpoint = commit_status_endpoint(repo, sha)
+    if ns.dry_run:
+        print(f"[dry-run] POST {endpoint}")
+        for line in _json.dumps(payload, indent=2).splitlines():
+            print(f"[dry-run] {line}")
+        print("[dry-run] nothing sent")
+        print(_STATUS_NOT_CHECK_NOTE)
+        return 0
+
+    cp = commit_status_create(repo, sha, token, payload)
+    if cp.returncode != 0:
+        reason = http_error_reason(cp, "failed posting commit status")
+        print(f"error: POST {endpoint}: {reason}", file=sys.stderr)
+        return 1
+    try:
+        created = _json.loads(cp.stdout)
+    except _json.JSONDecodeError:
+        created = {}
+    if not isinstance(created, dict):
+        created = {}
+    creator = created.get("creator")
+    login = creator.get("login", "?") if isinstance(creator, dict) else "?"
+    print(
+        f"Status posted: {payload['context']}={payload['state']} on {sha} "
+        f"(id {created.get('id', '?')}, by {login})"
+    )
+    print(_STATUS_NOT_CHECK_NOTE)
+    return 0
 
 
 def _add_apply_target_args(parser: argparse.ArgumentParser) -> None:
@@ -1648,7 +1729,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_cmd = subparsers.add_parser("pr", help="Interact with GitHub pull requests")
     pr_sub = pr_cmd.add_subparsers(
         dest="pr_command",
-        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer}",
+        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer,wait,status}",
         required=True,
     )
 
@@ -1842,6 +1923,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1800,
         help="Max seconds to wait before giving up (default: 1800)",
+    )
+
+    pr_status_cmd = pr_sub.add_parser(
+        "status",
+        help=(
+            "Post a commit status on a SHA (POST /repos/R/statuses/S). A commit "
+            "status is NOT a check run and cannot satisfy an App-pinned required check"
+        ),
+    )
+    pr_status_cmd.add_argument("--repo", required=True)
+    pr_status_cmd.add_argument(
+        "--sha",
+        required=True,
+        help="Commit SHA: 40 hex chars, or a short SHA resolved via the API",
+    )
+    pr_status_cmd.add_argument(
+        "--context", required=True, help="Status context, e.g. rook-approved"
+    )
+    pr_status_cmd.add_argument(
+        "--state",
+        required=True,
+        choices=list(COMMIT_STATUS_STATES),
+    )
+    pr_status_cmd.add_argument("--description", default=None)
+    pr_status_cmd.add_argument("--target-url", dest="target_url", default=None)
+    pr_status_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        help="Print the exact request and send nothing",
     )
 
     branch_cmd = subparsers.add_parser("branch", help="Manage GitHub branches")
@@ -4074,6 +4185,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(cp.stderr.strip(), file=sys.stderr)
             return cp.returncode
+
+        if ns.pr_command == "status":
+            return _pr_status(ns, target_repo, token)
 
     if ns.mode == "branch":
         import json as _json
