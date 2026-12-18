@@ -327,3 +327,83 @@ def test_dry_run_read_failure_says_unverified(
         '{"languages": ["python"], "query_suite": "extended", "state": "configured"}',
     ]
     assert all(method == "GET" for method, _, _ in api.calls)
+
+
+# --- odd responses ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("routes", "expected_warning"),
+    [
+        (
+            {_WORKFLOWS: _cp(0, "not json")},
+            "could not check for CodeQL workflows: unexpected workflow listing response",
+        ),
+        (
+            {_WORKFLOWS: _cp(0, json.dumps({"message": "dir"}))},
+            "could not check for CodeQL workflows: unexpected workflow listing response",
+        ),
+        (
+            {
+                _WORKFLOWS: _cp(
+                    0,
+                    json.dumps(
+                        [
+                            "junk",
+                            {"type": "dir", "name": "sub"},
+                            {"type": "file", "name": "a.yaml"},
+                        ]
+                    ),
+                ),
+                f"{_WORKFLOWS}/a.yaml": _cp(500, stderr='{"message":"boom"}'),
+            },
+            "could not check for CodeQL workflows: .github/workflows/a.yaml: "
+            "HTTP 500: boom",
+        ),
+        (
+            {
+                _WORKFLOWS: _cp(0, json.dumps([{"type": "file", "name": "a.yml"}])),
+                f"{_WORKFLOWS}/a.yml": _cp(0, "not json"),
+            },
+            "could not check for CodeQL workflows: .github/workflows/a.yml: "
+            "unexpected workflow content response",
+        ),
+    ],
+)
+def test_workflow_read_oddities_warn_and_continue(
+    monkeypatch: pytest.MonkeyPatch,
+    routes: dict[str, object],
+    expected_warning: str,
+) -> None:
+    routes = {**routes, _DEFAULT_SETUP: _configured(["python"])}
+    api, out, warn = _run(monkeypatch, routes, ["python"])
+    assert api.patches == []
+    assert out[0].startswith("SKIP  code scanning default setup: already configured")
+    assert warn == [f"Warning: {expected_warning}; using the standard payload."]
+
+
+@pytest.mark.parametrize("body", ["not json", json.dumps(["configured"])])
+def test_unexpected_default_setup_response_falls_back(
+    monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    api, _, warn = _run(monkeypatch, {_DEFAULT_SETUP: _cp(0, body)}, ["go"])
+    assert api.patches == [
+        {"state": "configured", "languages": ["go"], "query_suite": "extended"}
+    ]
+    assert warn == [
+        "Warning: could not read code scanning default setup: unexpected response; "
+        "using the standard payload."
+    ]
+
+
+def test_configured_without_suite_or_languages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {_DEFAULT_SETUP: _cp(0, json.dumps({"state": "configured"}))}
+    api, out, _ = _run(monkeypatch, routes, None)
+    assert out == [
+        "SKIP  code scanning default setup: already configured "
+        "(languages none, suite unset)"
+    ]
+    api, _, _ = _run(monkeypatch, routes, ["python"])
+    assert api.patches == [{"state": "configured", "languages": ["python"]}]

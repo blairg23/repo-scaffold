@@ -387,7 +387,13 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # PRs, this opens a branch + PR for it instead of just warning -- check for and merge that PR.
 # CodeQL default setup is enabled with the repo's own known languages (mapped to CodeQL's
 # language identifiers) and the extended query suite, when languages are known -- falls back
-# to GitHub's bare auto-detected default setup when they aren't. `repo-scaffold create` passes
+# to GitHub's bare auto-detected default setup when they aren't. It never shrinks or
+# downgrades what exists (#406): it first reads the live default setup and the workflows.
+# A workflow using github/codeql-action/analyze (advanced setup) -> SKIP. Already
+# configured -> union of existing + detected languages, existing query suite kept, and
+# SKIP when nothing is new. A failed read warns and falls back to the payload above.
+# --dry-run does the same reads and prints the exact PATCH payload or the SKIP line,
+# with "(could not verify existing setup)" when a read failed. `repo-scaffold create` passes
 # languages the same way: parsed from --languages when it scaffolds a new repo, detected from
 # disk when the local directory already exists and isn't touched by scaffolding.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
