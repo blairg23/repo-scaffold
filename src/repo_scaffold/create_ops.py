@@ -296,21 +296,23 @@ def _default_branch_ruleset_payload(
             },
         }
     )
-    return json.dumps(
-        {
-            "name": _SETTINGS_RULESET_NAME,
-            "target": "branch",
-            "enforcement": "active",
-            "conditions": {
-                "ref_name": {
-                    "include": ["~DEFAULT_BRANCH"],
-                    "exclude": [],
-                }
-            },
-            "rules": rules,
+    payload: dict[str, object] = {
+        "name": _SETTINGS_RULESET_NAME,
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {
+            "ref_name": {
+                "include": ["~DEFAULT_BRANCH"],
+                "exclude": [],
+            }
         },
-        indent=2,
-    )
+        "rules": rules,
+    }
+    if gate is not None:
+        # A merge gate has no bypass list. Sent explicitly so a PUT clears any
+        # actors already on the ruleset instead of leaving them in place.
+        payload["bypass_actors"] = []
+    return json.dumps(payload, indent=2)
 
 
 def _security_and_analysis_payload(feature: str) -> str:
@@ -642,6 +644,9 @@ def _gate_ruleset_payload(*, branch: str, gate: GateProfile) -> dict[str, object
         "name": _gate_ruleset_name(branch),
         "target": "branch",
         "enforcement": "active",
+        # Empty on purpose: nobody may bypass the gate. Sent on POST and PUT so
+        # an update also clears actors someone added by hand.
+        "bypass_actors": [],
         "conditions": {
             "ref_name": {
                 "include": [f"refs/heads/{branch}"],
@@ -677,14 +682,45 @@ def _status_check_label(key: tuple[object, object]) -> str:
     return f"{context!r}@{integration_id}"
 
 
+_UNKNOWN_PREFIX = "UNKNOWN "
+
+
+def _bypass_actors_drift(actual: dict[str, object]) -> list[str]:
+    """A gate ruleset must have an empty bypass list.
+
+    GitHub only returns ``bypass_actors`` to callers who can manage the
+    ruleset, so a missing key means we cannot tell: report UNKNOWN, never
+    "in sync".
+    """
+    if "bypass_actors" not in actual:
+        return [
+            f"{_UNKNOWN_PREFIX}bypass_actors not returned by the API "
+            "(token may lack admin access); cannot confirm the list is empty"
+        ]
+    actors = actual.get("bypass_actors")
+    if not isinstance(actors, list):
+        return [f"bypass_actors expected [] got {actors!r}"]
+    if actors:
+        return [f"bypass_actors expected [] got {actors!r}"]
+    return []
+
+
+def _is_unknown_detail(detail: str) -> bool:
+    return detail.startswith(_UNKNOWN_PREFIX)
+
+
 def _ruleset_drift(desired: dict[str, object], actual: dict[str, object]) -> list[str]:
     """List how ``actual`` differs from ``desired`` (empty list = in sync).
 
     Rule parameters are compared on the keys rs sets; extra keys GitHub adds
     are ignored. Required status checks compare as exact (context,
-    integration_id) sets, so a lost or changed app pin is drift.
+    integration_id) sets, so a lost or changed app pin is drift. When
+    ``desired`` carries ``bypass_actors`` (always [] for a gate), any actor on
+    ``actual`` is drift and a missing list is UNKNOWN.
     """
     drifts: list[str] = []
+    if "bypass_actors" in desired:
+        drifts.extend(_bypass_actors_drift(actual))
     for key in ("target", "enforcement"):
         if actual.get(key) != desired.get(key):
             drifts.append(
@@ -814,7 +850,10 @@ def _sync_gate_ruleset(
 
     out(f"{prefix}merge-gate ruleset {name!r} on {repo}: {action}")
     for detail in drifts:
-        out(f"{prefix}  DRIFT {detail}")
+        if _is_unknown_detail(detail):
+            out(f"{prefix}  {detail}")
+        else:
+            out(f"{prefix}  DRIFT {detail}")
     if dry_run:
         out(f"{prefix}payload:")
         for line in json.dumps(desired, indent=2).splitlines():
@@ -1706,6 +1745,8 @@ def _compare_ruleset_against_baseline(
         drifts.append("multiple managed default-branch rulesets found")
 
     ruleset = managed_rulesets[0]
+    if gate is not None:
+        drifts.extend(_bypass_actors_drift(ruleset))
     if ruleset.get("target") != "branch":
         drifts.append(f"target expected 'branch' got {ruleset.get('target')!r}")
     if ruleset.get("enforcement") != "active":
@@ -2445,9 +2486,12 @@ def _check_settings(
     rulesets = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
     detailed_rulesets: list[dict[str, object]] = []
     for ruleset in rulesets:
+        # The list endpoint never includes bypass_actors, so a gate check
+        # always loads the full ruleset.
         if _is_managed_ruleset_name(ruleset.get("name")) and (
             not isinstance(ruleset.get("conditions"), dict)
             or not isinstance(ruleset.get("rules"), list)
+            or (gate is not None and "bypass_actors" not in ruleset)
         ):
             ruleset_id = ruleset.get("id")
             if isinstance(ruleset_id, int):
@@ -2472,7 +2516,13 @@ def _check_settings(
         failed += 1
         for detail in ruleset_drifts:
             drifts.append(f"managed default-branch ruleset: {detail}")
-            out(f"DRIFT managed default-branch ruleset: {detail}")
+            if _is_unknown_detail(detail):
+                out(
+                    "UNKNOWN managed default-branch ruleset: "
+                    f"{detail[len(_UNKNOWN_PREFIX):]}"
+                )
+            else:
+                out(f"DRIFT managed default-branch ruleset: {detail}")
     else:
         passed += 1
         out("PASS  managed default-branch ruleset")

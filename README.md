@@ -249,6 +249,7 @@ The `rook` gate profile makes merges wait for Rook's GitHub App (`rook-meowy-rev
 
 - `required_approving_review_count: 1` (override with `--approvals N`), stale-review dismissal on, last-push approval on
 - required status check `rook-approved` pinned to `integration_id: 5973496`, so only a check run from that App satisfies it
+- `bypass_actors: []`: nobody can bypass the gate. It is sent on every create and update, so an update also removes actors added by hand
 
 ```bash
 # Preview the default-branch ruleset with the gate profile (no writes)
@@ -260,7 +261,7 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --apply
 ```
 
-`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It targets exactly `refs/heads/<branch>`: it refuses the repo's default branch (use `apply rules --gate` there), patterns (`* ? [ ]`), `~DEFAULT_BRANCH`/`~ALL` and `refs/` prefixes, and never edits any other ruleset. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Without `--gate`, `apply rules` and `check rules` behave exactly as before. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
+`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It targets exactly `refs/heads/<branch>`: it refuses the repo's default branch (use `apply rules --gate` there), patterns (`* ? [ ]`), `~DEFAULT_BRANCH`/`~ALL` and `refs/` prefixes, and never edits any other ruleset. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Any bypass actor counts as drift, for `apply gate` and for `check rules --gate`. GitHub only returns `bypass_actors` to tokens that can manage rulesets; when it is missing the report says `UNKNOWN`, never unchanged (and `check rules` exits non-zero). Without `--gate`, `apply rules` and `check rules` behave exactly as before. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
 
 ### `project`
 

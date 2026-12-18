@@ -254,6 +254,7 @@ poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TI
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run]  # commit status; never satisfies an App-pinned check such as rook-approved
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
 ```
 
@@ -336,6 +337,20 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # languages the same way: parsed from --languages when it scaffolds a new repo, detected from
 # disk when the local directory already exists and isn't touched by scaffolding.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
+
+# Bot merge gate: `rook` profile = 1 approval (override --approvals N), stale-review
+# dismissal, last-push approval, required check `rook-approved` pinned to the
+# rook-meowy-review App (integration_id 5973496), and an EMPTY bypass list
+# (`bypass_actors: []` is sent on every POST/PUT, so an update clears hand-added actors).
+# Without --gate, apply/check rules behave exactly as before.
+poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run   # preview
+poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook             # drift on every gate field
+# Gate ONE non-default branch (pilot) with its own ruleset
+# `merge-gate <branch> (managed by repo-scaffold)`. Previews unless --apply; idempotent.
+# --branch must be one literal branch: refuses the default branch, `* ? [ ]`,
+# `~DEFAULT_BRANCH`/`~ALL` and `refs/`. Any bypass actor is DRIFT; if the API omits
+# `bypass_actors` (token without admin) the result is UNKNOWN, never "unchanged".
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [--apply]
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]

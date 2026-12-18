@@ -33,7 +33,7 @@ def _cp(
 
 def _rules(payload: str | dict[str, object]) -> dict[str, dict[str, object]]:
     data = json.loads(payload) if isinstance(payload, str) else payload
-    return {rule["type"]: rule for rule in data["rules"]}  # type: ignore[index]
+    return {rule["type"]: rule for rule in data["rules"]}  # type: ignore[index,union-attr]
 
 
 # --- profile resolution -----------------------------------------------------
@@ -727,4 +727,229 @@ def test_cli_apply_gate_default_branch_refusal_exits_1(
     assert rc == 1
     err = capsys.readouterr().err
     assert "'main' is the default branch of acme/r" in err
+    assert fake.writes == []
+
+
+# --- bypass actors (Rook review on #391) -----------------------------------
+
+BYPASS_ACTOR = {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}
+
+
+def test_gate_ruleset_payload_sends_empty_bypass_actors() -> None:
+    payload = create_ops._gate_ruleset_payload(branch="b", gate=ROOK)
+    assert payload["bypass_actors"] == []
+
+
+def test_default_payload_sends_empty_bypass_actors_only_with_gate() -> None:
+    assert (
+        json.loads(
+            create_ops._default_branch_ruleset_payload(languages=["go"], gate=ROOK)
+        )["bypass_actors"]
+        == []
+    )
+    assert "bypass_actors" not in json.loads(
+        create_ops._default_branch_ruleset_payload(languages=["go"])
+    )
+
+
+def test_ruleset_drift_flags_any_bypass_actor() -> None:
+    desired = create_ops._gate_ruleset_payload(branch="b", gate=ROOK)
+    live = _live_copy(desired)
+    live["bypass_actors"] = [BYPASS_ACTOR]
+    assert create_ops._ruleset_drift(desired, live) == [
+        f"bypass_actors expected [] got {[BYPASS_ACTOR]!r}"
+    ]
+    live["bypass_actors"] = None
+    assert create_ops._ruleset_drift(desired, live) == [
+        "bypass_actors expected [] got None"
+    ]
+
+
+def test_ruleset_drift_missing_bypass_actors_is_unknown_not_unchanged() -> None:
+    desired = create_ops._gate_ruleset_payload(branch="b", gate=ROOK)
+    live = _live_copy(desired)
+    del live["bypass_actors"]
+    drifts = create_ops._ruleset_drift(desired, live)
+    assert len(drifts) == 1
+    assert drifts[0].startswith("UNKNOWN bypass_actors not returned")
+
+
+def test_sync_gate_ruleset_put_clears_bypass_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desired = create_ops._gate_ruleset_payload(branch="gate-pilot/base", gate=ROOK)
+    live = _live_copy(desired)
+    live["id"] = 7
+    live["bypass_actors"] = [BYPASS_ACTOR]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    result = _sync(fake, dry_run=False, lines=lines)
+    assert result.action == "update"
+    assert result.drifts == (f"bypass_actors expected [] got {[BYPASS_ACTOR]!r}",)
+    assert any(line.startswith("  DRIFT bypass_actors") for line in lines)
+    method, endpoint, body = fake.writes[0]
+    assert (method, endpoint) == ("PUT", "/repos/acme/r/rulesets/7")
+    assert body["bypass_actors"] == []
+
+
+def test_sync_gate_ruleset_post_sends_empty_bypass_actors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    _sync(fake, dry_run=False, lines=[])
+    method, _endpoint, body = fake.writes[0]
+    assert method == "POST"
+    assert body["bypass_actors"] == []
+
+
+def test_sync_gate_ruleset_unreadable_bypass_is_unknown_and_never_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desired = create_ops._gate_ruleset_payload(branch="gate-pilot/base", gate=ROOK)
+    live = _live_copy(desired)
+    del live["bypass_actors"]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    result = _sync(fake, dry_run=True, lines=lines)
+    assert result.action == "planned update"
+    assert any(line.startswith("[dry-run]   UNKNOWN bypass_actors") for line in lines)
+    assert not any("DRIFT bypass_actors" in line for line in lines)
+    assert fake.writes == []
+
+
+def test_sync_default_ruleset_with_gate_put_sends_empty_bypass_actors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = _managed_ruleset(ROOK)
+    live["id"] = 3
+    live["bypass_actors"] = [BYPASS_ACTOR]
+    fake = FakeGitHub([live])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    create_ops._sync_default_branch_ruleset(
+        repo_dir=Path("."), env={}, repo="acme/r", out=lambda _l: None, gate=ROOK
+    )
+    method, endpoint, body = fake.writes[0]
+    assert (method, endpoint) == ("PUT", "/repos/acme/r/rulesets/3")
+    assert body["bypass_actors"] == []
+
+
+def test_compare_baseline_with_gate_flags_bypass_actor_and_unknown() -> None:
+    ruleset = _managed_ruleset(ROOK)
+    ruleset["bypass_actors"] = [BYPASS_ACTOR]
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["go"], gate=ROOK
+    )
+    assert drifts == [f"bypass_actors expected [] got {[BYPASS_ACTOR]!r}"]
+    del ruleset["bypass_actors"]
+    drifts = create_ops._compare_ruleset_against_baseline(
+        [ruleset], default_branch="main", languages=["go"], gate=ROOK
+    )
+    assert len(drifts) == 1 and drifts[0].startswith("UNKNOWN bypass_actors")
+
+
+def test_compare_baseline_without_gate_ignores_bypass_actors() -> None:
+    ruleset = _managed_ruleset(None)
+    ruleset["bypass_actors"] = [BYPASS_ACTOR]
+    assert (
+        create_ops._compare_ruleset_against_baseline(
+            [ruleset], default_branch="main", languages=["go"]
+        )
+        == []
+    )
+
+
+def _check_settings_with_gate(
+    monkeypatch: pytest.MonkeyPatch, detailed: dict[str, object]
+) -> tuple[create_ops.SettingsCheckSummary, list[str], list[int]]:
+    monkeypatch.setattr(
+        create_ops,
+        "_get_repo_info",
+        lambda **_: {
+            **json.loads(create_ops._repo_patch_payload()),
+            "default_branch": "main",
+            "visibility": "public",
+            "security_and_analysis": {
+                "secret_scanning": {"status": "enabled"},
+                "secret_scanning_push_protection": {"status": "enabled"},
+            },
+        },
+    )
+    # The list endpoint returns full rules but never bypass_actors.
+    summary_item = {k: v for k, v in detailed.items() if k != "bypass_actors"}
+    monkeypatch.setattr(create_ops, "_list_repo_rulesets", lambda **_: [summary_item])
+    fetched: list[int] = []
+
+    def _get(**kw: object) -> dict[str, object]:
+        fetched.append(int(kw["ruleset_id"]))  # type: ignore[call-overload]
+        return detailed
+
+    monkeypatch.setattr(create_ops, "_get_repo_ruleset", _get)
+    monkeypatch.setattr(
+        create_ops, "_legacy_branch_protection_exists", lambda **_: False
+    )
+    monkeypatch.setattr(
+        create_ops, "_optional_endpoint_feature_enabled", lambda **_: (True, "enabled")
+    )
+    lines: list[str] = []
+    summary = create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"), env={}, repo="acme/r", out=lines.append, gate=ROOK
+    )
+    return summary, lines, fetched
+
+
+def test_check_rules_gate_fetches_detail_and_flags_bypass_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detailed = json.loads(create_ops._default_branch_ruleset_payload(gate=ROOK))
+    detailed["id"] = 123
+    detailed["bypass_actors"] = [BYPASS_ACTOR]
+    summary, lines, fetched = _check_settings_with_gate(monkeypatch, detailed)
+    assert fetched == [123]
+    assert summary.failed == 1
+    assert any(
+        line.startswith("DRIFT managed default-branch ruleset: bypass_actors")
+        for line in lines
+    )
+
+    detailed["bypass_actors"] = []
+    summary, lines, _ = _check_settings_with_gate(monkeypatch, detailed)
+    assert summary.failed == 0
+    assert "PASS  managed default-branch ruleset" in lines
+
+
+def test_check_rules_gate_unreadable_bypass_is_unknown_and_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detailed = json.loads(create_ops._default_branch_ruleset_payload(gate=ROOK))
+    detailed["id"] = 123
+    del detailed["bypass_actors"]
+    summary, lines, _ = _check_settings_with_gate(monkeypatch, detailed)
+    assert summary.failed == 1
+    assert any(
+        line.startswith("UNKNOWN managed default-branch ruleset: bypass_actors")
+        for line in lines
+    )
+    assert "PASS  managed default-branch ruleset" not in lines
+
+
+@pytest.mark.parametrize("branch", ["rel?ase", "[mb]ain", "a[b", "a]b", "gate?"])
+def test_gate_branch_refuses_fnmatch_metacharacters(branch: str) -> None:
+    with pytest.raises(RuntimeError, match="plain branch name"):
+        create_ops._gate_ruleset_payload(branch=branch, gate=ROOK)
+
+
+def test_cli_apply_gate_refuses_fnmatch_branch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = FakeGitHub()
+    monkeypatch.setattr(create_ops, "_api", fake)
+    monkeypatch.setattr(create_ops, "_ensure_tools", lambda: None)
+    monkeypatch.setattr(create_ops, "_build_env", lambda _d: {"GH_TOKEN": "x"})
+    monkeypatch.setattr(create_ops, "_ensure_gh_auth", lambda _d, _e: None)
+    rc = main(["apply", "gate", "--repo", "acme/r", "--branch", "rel?ase", "--apply"])
+    assert rc == 1
+    assert "plain branch name" in capsys.readouterr().err
     assert fake.writes == []

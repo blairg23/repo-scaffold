@@ -67,6 +67,7 @@ poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRAN
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run]  # commit status; never satisfies an App-pinned check such as rook-approved
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr rerun --repo OWNER/REPO --pr-number N [--failed-only]
 poetry run repo-scaffold pr list-comments --repo OWNER/REPO --pr-number N [--json]
@@ -120,6 +121,20 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # GitHub's bare auto-detected default otherwise. `create` passes languages the same way:
 # parsed from --languages when scaffolding, detected from disk for an existing directory.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
+
+# Bot merge gate: `rook` profile = 1 approval (override --approvals N), stale-review
+# dismissal, last-push approval, required check `rook-approved` pinned to the
+# rook-meowy-review App (integration_id 5973496), and an EMPTY bypass list
+# (`bypass_actors: []` is sent on every POST/PUT, so an update clears hand-added actors).
+# Without --gate, apply/check rules behave exactly as before.
+poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run   # preview
+poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook             # drift on every gate field
+# Gate ONE non-default branch (pilot) with its own ruleset
+# `merge-gate <branch> (managed by repo-scaffold)`. Previews unless --apply; idempotent.
+# --branch must be one literal branch: refuses the default branch, `* ? [ ]`,
+# `~DEFAULT_BRANCH`/`~ALL` and `refs/`. Any bypass actor is DRIFT; if the API omits
+# `bypass_actors` (token without admin) the result is UNKNOWN, never "unchanged".
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [--apply]
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]
