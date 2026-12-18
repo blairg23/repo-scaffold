@@ -137,7 +137,7 @@ RS_FILES = {
 def _setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     bv.clear_cache()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _p, **_kw: "tok")
 
     def _no_network(*_a: Any, **_k: Any) -> None:
         raise AssertionError("unexpected network call")
