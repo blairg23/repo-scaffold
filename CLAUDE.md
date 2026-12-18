@@ -115,6 +115,8 @@ poetry run repo-scaffold apply templates --path . --name NAME --owner OWNER
 # New project OR existing local code with no .git:
 poetry run repo-scaffold create --repo OWNER/REPO --visibility public --path /path/to/code
 
+# automated-security-fixes and private-vulnerability-reporting answer 200 either way:
+# the "enabled" field decides (true = PASS, false = DRIFT, missing = UNKNOWN, exit 3).
 poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK
