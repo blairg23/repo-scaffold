@@ -389,14 +389,16 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # language identifiers) and the extended query suite, when languages are known -- falls back
 # to GitHub's bare auto-detected default setup when they aren't. CodeQL's `actions` language
 # (workflow injection, unsafe pull_request_target) is added whenever the default branch has a
-# .github/workflows/*.yml or *.yaml, or the listing can't be read (every scaffolded repo has
-# workflows) (Rook, #406). It never shrinks or
+# .github/workflows/*.yml or *.yaml (Rook, #406). It never shrinks or
 # downgrades what exists (#406): it first reads the live default setup and the workflows.
 # A workflow using github/codeql-action/analyze (advanced setup) -> SKIP. Already
 # configured -> union of existing + detected languages, existing query suite kept, and
-# SKIP when nothing is new. A failed read warns and falls back to the payload above.
-# --dry-run does the same reads and prints the exact PATCH payload or the SKIP line,
-# with "(could not verify existing setup)" when a read failed. `repo-scaffold create` passes
+# SKIP when nothing is new. It fails closed (Rook, #407): if the workflow listing, any
+# workflow file or the current setup can't be read (HTTP error, network error, bad JSON),
+# it prints a WARN line and a SKIP line and changes nothing, because the unread part could
+# hide an advanced-setup workflow, a language or the query suite. A missing
+# .github/workflows (404) just means no workflows.
+# --dry-run does the same reads and prints the exact PATCH payload, or the same WARN/SKIP lines. `repo-scaffold create` passes
 # languages the same way: parsed from --languages when it scaffolds a new repo, detected from
 # disk when the local directory already exists and isn't touched by scaffolding.
 poetry run repo-scaffold apply rules --repo OWNER/REPO --apply

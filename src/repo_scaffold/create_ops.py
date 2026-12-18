@@ -2299,8 +2299,8 @@ class CodeScanningDefaultSetupPlan:
     """What applying CodeQL default setup would do (#406).
 
     ``payload`` is the PATCH body, or ``None`` when the step is skipped (see
-    ``skip_reason``). ``warnings`` lists reads that failed, so the payload
-    could not be checked against the live state.
+    ``skip_reason``). ``warnings`` explains a read that failed; a failed read
+    always means a skip, never a PATCH (fail closed, Rook on #407).
     """
 
     payload: dict[str, object] | None
@@ -2346,9 +2346,25 @@ def _workflow_uses_codeql_analyze(text: str) -> bool:
     return False
 
 
+def _safe_read(
+    *, repo_dir: Path, env: dict[str, str], endpoint: str
+) -> subprocess.CompletedProcess[str]:
+    """GET ``endpoint``; a network exception becomes a failed result."""
+    try:
+        return _api(repo_dir=repo_dir, env=env, method="GET", endpoint=endpoint)
+    except (OSError, ValueError) as exc:
+        return subprocess.CompletedProcess(
+            args=["api"], returncode=1, stdout="", stderr=f"network error: {exc}"
+        )
+
+
 @dataclass(frozen=True)
 class _WorkflowScan:
-    """Result of reading ``.github/workflows`` on the default branch."""
+    """Result of reading ``.github/workflows`` on the default branch.
+
+    ``error`` is set when any part of the scan could not be read; the scan
+    then proves nothing and the caller must not change default setup.
+    """
 
     codeql_workflows: list[str]
     has_workflows: bool
@@ -2360,15 +2376,12 @@ def _find_codeql_workflows(
 ) -> _WorkflowScan:
     """Scan the default branch's workflows through the contents API.
 
-    A missing ``.github/workflows`` directory (404) means no workflows. When
-    the listing cannot be read, ``has_workflows`` is assumed True: every
-    rs-scaffolded repo ships workflows, so the ``actions`` scan stays on.
+    A missing ``.github/workflows`` directory (404) means no workflows. Any
+    other failure (listing or a single file unreadable, bad JSON, network
+    error) sets ``error``: an unread file could be a CodeQL workflow.
     """
-    cp = _api(
-        repo_dir=repo_dir,
-        env=env,
-        method="GET",
-        endpoint=f"/repos/{repo}/contents/{_WORKFLOWS_DIR}",
+    cp = _safe_read(
+        repo_dir=repo_dir, env=env, endpoint=f"/repos/{repo}/contents/{_WORKFLOWS_DIR}"
     )
     if cp.returncode == 404:
         return _WorkflowScan([], has_workflows=False)
@@ -2397,11 +2410,8 @@ def _find_codeql_workflows(
             continue
         has_workflows = True
         path = str(entry.get("path") or f"{_WORKFLOWS_DIR}/{name}")
-        file_cp = _api(
-            repo_dir=repo_dir,
-            env=env,
-            method="GET",
-            endpoint=f"/repos/{repo}/contents/{quote(path)}",
+        file_cp = _safe_read(
+            repo_dir=repo_dir, env=env, endpoint=f"/repos/{repo}/contents/{quote(path)}"
         )
         if file_cp.returncode != 0:
             return _WorkflowScan(
@@ -2425,6 +2435,17 @@ def _find_codeql_workflows(
     return _WorkflowScan(found, has_workflows=has_workflows)
 
 
+def _unreadable_plan(what: str, reason: str, skip: str) -> CodeScanningDefaultSetupPlan:
+    return CodeScanningDefaultSetupPlan(
+        payload=None,
+        skip_reason=skip,
+        warnings=(
+            f"{_CODE_SCANNING_DEFAULT_SETUP}: could not read {what} ({reason}); "
+            "not changing it",
+        ),
+    )
+
+
 def _plan_code_scanning_default_setup(
     *,
     repo_dir: Path,
@@ -2434,59 +2455,65 @@ def _plan_code_scanning_default_setup(
 ) -> CodeScanningDefaultSetupPlan:
     """Decide the default-setup PATCH without shrinking what is there (#406).
 
+    Fails closed (Rook on #407): if the workflows or the current setup can't
+    be read, nothing is changed (WARN + SKIP), because the unread part could
+    hide a CodeQL workflow, a language or a query suite we would overwrite.
+
     - A repo with its own CodeQL workflow (advanced setup) is skipped.
     - ``actions`` joins the detected languages when the repo has a
-      ``.github/workflows/*.yml``/``*.yaml`` (or the listing can't be read).
+      ``.github/workflows/*.yml``/``*.yaml``.
     - An already-configured setup keeps every language it has and its
       query suite; detected languages are added. Nothing new means skip.
     - Not configured: the standard payload.
-    - A failed read warns and falls back to the standard payload.
     """
-    warnings: list[str] = []
     scan = _find_codeql_workflows(repo_dir=repo_dir, env=env, repo=repo)
-    workflows, workflow_error = scan.codeql_workflows, scan.error
-    detected = _detected_codeql_languages(languages, has_workflows=scan.has_workflows)
-    standard = _standard_default_setup_payload(detected)
-    if workflows:
+    if scan.error is not None:
+        return _unreadable_plan(
+            "CodeQL workflows", scan.error, "CodeQL workflows unreadable"
+        )
+    if scan.codeql_workflows:
         return CodeScanningDefaultSetupPlan(
             payload=None,
             skip_reason=(
-                f"advanced setup workflow present ({', '.join(workflows)} uses "
+                f"advanced setup workflow present "
+                f"({', '.join(scan.codeql_workflows)} uses "
                 f"{_CODEQL_ANALYZE_ACTION}); default setup would conflict"
             ),
         )
-    if workflow_error is not None:
-        warnings.append(f"could not check for CodeQL workflows: {workflow_error}")
+    detected = _detected_codeql_languages(languages, has_workflows=scan.has_workflows)
 
-    cp = _api(
+    unreadable = "current setup unreadable"
+    cp = _safe_read(
         repo_dir=repo_dir,
         env=env,
-        method="GET",
         endpoint=f"/repos/{repo}/code-scanning/default-setup",
     )
     if cp.returncode != 0:
         reason = _read_failure_reason(cp, fallback="default setup read failed")
-        warnings.append(f"could not read {_CODE_SCANNING_DEFAULT_SETUP}: {reason}")
-        return CodeScanningDefaultSetupPlan(payload=standard, warnings=tuple(warnings))
+        return _unreadable_plan("current setup", reason, unreadable)
     try:
         current = json.loads(cp.stdout)
     except json.JSONDecodeError:
         current = None
-    if not isinstance(current, dict):
-        warnings.append(
-            f"could not read {_CODE_SCANNING_DEFAULT_SETUP}: unexpected response"
-        )
-        return CodeScanningDefaultSetupPlan(payload=standard, warnings=tuple(warnings))
+    if not isinstance(current, dict) or not isinstance(current.get("state"), str):
+        return _unreadable_plan("current setup", "unexpected response", unreadable)
 
     if current.get("state") != "configured":
-        return CodeScanningDefaultSetupPlan(payload=standard, warnings=tuple(warnings))
+        return CodeScanningDefaultSetupPlan(
+            payload=_standard_default_setup_payload(detected)
+        )
 
     raw_existing = current.get("languages")
-    existing = sorted(
-        {str(lang) for lang in raw_existing}
-        if isinstance(raw_existing, list)
-        else set()
-    )
+    # A configured setup always lists its languages; without a readable list
+    # we can't tell what a PATCH would drop.
+    if not (
+        isinstance(raw_existing, list)
+        and all(isinstance(lang, str) for lang in raw_existing)
+    ):
+        return _unreadable_plan(
+            "current setup", "unexpected languages value", unreadable
+        )
+    existing = sorted(set(raw_existing))
     suite = current.get("query_suite")
     suite_text = str(suite) if suite else "unset"
     missing = [lang for lang in detected if lang not in existing]
@@ -2497,7 +2524,6 @@ def _plan_code_scanning_default_setup(
                 f"already configured (languages {', '.join(existing) or 'none'}, "
                 f"suite {suite_text})"
             ),
-            warnings=tuple(warnings),
         )
     payload: dict[str, object] = {
         "state": "configured",
@@ -2505,20 +2531,19 @@ def _plan_code_scanning_default_setup(
     }
     if suite:
         payload["query_suite"] = suite
-    return CodeScanningDefaultSetupPlan(payload=payload, warnings=tuple(warnings))
+    return CodeScanningDefaultSetupPlan(payload=payload)
 
 
 def _code_scanning_default_setup_lines(
     plan: CodeScanningDefaultSetupPlan, *, repo: str
 ) -> list[str]:
     """Human-readable lines for a plan (used by the dry run)."""
-    lines = [f"WARN  {w}; using the standard payload" for w in plan.warnings]
+    lines = [f"WARN  {w}" for w in plan.warnings]
     if plan.payload is None:
         lines.append(f"SKIP  {_CODE_SCANNING_DEFAULT_SETUP}: {plan.skip_reason}")
         return lines
-    unverified = " (could not verify existing setup)" if plan.warnings else ""
     lines.append(
-        f"enable {_CODE_SCANNING_DEFAULT_SETUP}{unverified}: PATCH "
+        f"enable {_CODE_SCANNING_DEFAULT_SETUP}: PATCH "
         f"/repos/{repo}/code-scanning/default-setup "
         f"{json.dumps(plan.payload, sort_keys=True)}"
     )
@@ -2538,7 +2563,7 @@ def _enable_code_scanning_default_setup(
         repo_dir=repo_dir, env=env, repo=repo, languages=languages
     )
     for warning in plan.warnings:
-        warn(f"Warning: {warning}; using the standard payload.")
+        warn(f"WARN  {warning}")
     if plan.payload is None:
         out(f"SKIP  {_CODE_SCANNING_DEFAULT_SETUP}: {plan.skip_reason}")
         return

@@ -229,37 +229,101 @@ def test_commented_out_analyze_is_not_advanced_setup() -> None:
     assert not create_ops._workflow_uses_codeql_analyze(_PLAIN_WORKFLOW)
 
 
-def test_read_failure_warns_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    routes = {
-        _DEFAULT_SETUP: _cp(
-            403, stderr='{"message":"Resource not accessible by integration"}'
-        )
-    }
-    api, out, warn = _run(monkeypatch, routes, ["python"])
-    assert api.patches == [
-        {"state": "configured", "languages": ["python"], "query_suite": "extended"}
-    ]
-    assert out == ["Enabled code scanning default setup."]
-    assert warn == [
-        "Warning: could not read code scanning default setup: HTTP 403: "
-        "Resource not accessible by integration; using the standard payload."
-    ]
+_SETUP_SKIP = "SKIP  code scanning default setup: current setup unreadable"
+_WORKFLOWS_SKIP = "SKIP  code scanning default setup: CodeQL workflows unreadable"
 
 
-def test_workflow_listing_failure_warns_but_still_protects_existing(
-    monkeypatch: pytest.MonkeyPatch,
+def _setup_warn(reason: str) -> str:
+    return (
+        "WARN  code scanning default setup: could not read current setup "
+        f"({reason}); not changing it"
+    )
+
+
+def _workflows_warn(reason: str) -> str:
+    return (
+        "WARN  code scanning default setup: could not read CodeQL workflows "
+        f"({reason}); not changing it"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(403, "Resource not accessible by integration"), (502, "Bad Gateway")],
+)
+def test_setup_read_failure_skips_without_patch(
+    monkeypatch: pytest.MonkeyPatch, status: int, message: str
 ) -> None:
+    """Rook's probe on #407: a 502 on the GET must not fall back to a PATCH."""
     routes = {
-        _WORKFLOWS: _cp(500, stderr='{"message":"Server Error"}'),
-        _DEFAULT_SETUP: _configured(["actions", "python"]),
+        **_CI_ONLY_WORKFLOWS,
+        _DEFAULT_SETUP: _cp(status, stderr=json.dumps({"message": message})),
     }
     api, out, warn = _run(monkeypatch, routes, ["python"])
     assert api.patches == []
-    assert out[0].startswith("SKIP  code scanning default setup: already configured")
-    assert warn == [
-        "Warning: could not check for CodeQL workflows: HTTP 500: Server Error; "
-        "using the standard payload."
+    assert all(method == "GET" for method, _, _ in api.calls)
+    assert warn == [_setup_warn(f"HTTP {status}: {message}")]
+    assert out == [_SETUP_SKIP]
+    api, lines = _dry_run(monkeypatch, routes, ["python"])
+    assert lines == [
+        f"[dry-run] {_setup_warn(f'HTTP {status}: {message}')}",
+        f"[dry-run] {_SETUP_SKIP}",
     ]
+    assert all(method == "GET" for method, _, _ in api.calls)
+
+
+def test_setup_read_network_exception_skips(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _FakeApi({_DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"}))})
+
+    def _flaky(**kwargs: object) -> object:
+        if kwargs["endpoint"] == _DEFAULT_SETUP:
+            api.calls.append(("GET", _DEFAULT_SETUP, None))
+            raise TimeoutError("timed out")
+        return api(**kwargs)
+
+    monkeypatch.setattr(create_ops, "_api", _flaky)
+    out: list[str] = []
+    warn: list[str] = []
+    create_ops._enable_code_scanning_default_setup(
+        repo_dir=Path("/tmp/repo"),
+        env={},
+        repo=_REPO,
+        out=out.append,
+        warn=warn.append,
+        languages=["python"],
+    )
+    assert api.patches == []
+    assert warn == [_setup_warn("network error: timed out")]
+    assert out == [_SETUP_SKIP]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        _configured(["actions", "python"]),
+        _cp(0, json.dumps({"state": "not-configured"})),
+    ],
+)
+def test_workflow_listing_failure_skips_without_patch(
+    monkeypatch: pytest.MonkeyPatch, setup: object
+) -> None:
+    """Rook's probe on #407: a 403 on the workflow listing can hide an
+    advanced-setup CodeQL workflow, so default setup is left alone."""
+    routes = {
+        _WORKFLOWS: _cp(403, stderr='{"message":"Forbidden"}'),
+        _DEFAULT_SETUP: setup,
+    }
+    api, out, warn = _run(monkeypatch, routes, ["python"])
+    assert api.patches == []
+    assert warn == [_workflows_warn("HTTP 403: Forbidden")]
+    assert out == [_WORKFLOWS_SKIP]
+    assert all(endpoint != _DEFAULT_SETUP for _, endpoint, _ in api.calls)
+    api, lines = _dry_run(monkeypatch, routes, ["python"])
+    assert lines == [
+        f"[dry-run] {_workflows_warn('HTTP 403: Forbidden')}",
+        f"[dry-run] {_WORKFLOWS_SKIP}",
+    ]
+    assert all(method == "GET" for method, _, _ in api.calls)
 
 
 def test_patch_failure_still_warns(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,17 +378,12 @@ def test_dry_run_prints_exact_union_payload(monkeypatch: pytest.MonkeyPatch) -> 
     assert all(method == "GET" for method, _, _ in api.calls)
 
 
-def test_dry_run_read_failure_says_unverified(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dry_run_read_failure_skips(monkeypatch: pytest.MonkeyPatch) -> None:
     routes = {_DEFAULT_SETUP: _cp(403, stderr='{"message":"Forbidden"}')}
     api, lines = _dry_run(monkeypatch, routes, ["python"])
     assert lines == [
-        "[dry-run] WARN  could not read code scanning default setup: HTTP 403: "
-        "Forbidden; using the standard payload",
-        "[dry-run] enable code scanning default setup (could not verify existing "
-        f"setup): PATCH {_DEFAULT_SETUP} "
-        '{"languages": ["python"], "query_suite": "extended", "state": "configured"}',
+        f"[dry-run] {_setup_warn('HTTP 403: Forbidden')}",
+        f"[dry-run] {_SETUP_SKIP}",
     ]
     assert all(method == "GET" for method, _, _ in api.calls)
 
@@ -337,11 +396,11 @@ def test_dry_run_read_failure_says_unverified(
     [
         (
             {_WORKFLOWS: _cp(0, "not json")},
-            "could not check for CodeQL workflows: unexpected workflow listing response",
+            "unexpected workflow listing response",
         ),
         (
             {_WORKFLOWS: _cp(0, json.dumps({"message": "dir"}))},
-            "could not check for CodeQL workflows: unexpected workflow listing response",
+            "unexpected workflow listing response",
         ),
         (
             {
@@ -357,51 +416,58 @@ def test_dry_run_read_failure_says_unverified(
                 ),
                 f"{_WORKFLOWS}/a.yaml": _cp(500, stderr='{"message":"boom"}'),
             },
-            "could not check for CodeQL workflows: .github/workflows/a.yaml: "
-            "HTTP 500: boom",
+            ".github/workflows/a.yaml: HTTP 500: boom",
         ),
         (
             {
                 _WORKFLOWS: _cp(0, json.dumps([{"type": "file", "name": "a.yml"}])),
                 f"{_WORKFLOWS}/a.yml": _cp(0, "not json"),
             },
-            "could not check for CodeQL workflows: .github/workflows/a.yml: "
-            "unexpected workflow content response",
+            ".github/workflows/a.yml: unexpected workflow content response",
         ),
     ],
 )
-def test_workflow_read_oddities_warn_and_continue(
+def test_workflow_read_oddities_skip(
     monkeypatch: pytest.MonkeyPatch,
     routes: dict[str, object],
     expected_warning: str,
 ) -> None:
-    # Each case either lists a workflow file or can't read the listing, so
-    # actions counts as detected; the configured superset still skips.
-    routes = {**routes, _DEFAULT_SETUP: _configured(["actions", "python"])}
+    # Any unreadable part of the workflow scan could be a CodeQL workflow.
+    routes = {**routes, _DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"}))}
     api, out, warn = _run(monkeypatch, routes, ["python"])
     assert api.patches == []
-    assert out[0].startswith("SKIP  code scanning default setup: already configured")
-    assert warn == [f"Warning: {expected_warning}; using the standard payload."]
+    assert out == [_WORKFLOWS_SKIP]
+    assert warn == [_workflows_warn(expected_warning)]
 
 
-@pytest.mark.parametrize("body", ["not json", json.dumps(["configured"])])
-def test_unexpected_default_setup_response_falls_back(
-    monkeypatch: pytest.MonkeyPatch, body: str
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("not json", "unexpected response"),
+        (json.dumps(["configured"]), "unexpected response"),
+        (json.dumps({"languages": ["go"]}), "unexpected response"),
+        (json.dumps({"state": "configured"}), "unexpected languages value"),
+        (
+            json.dumps({"state": "configured", "languages": "python"}),
+            "unexpected languages value",
+        ),
+    ],
+)
+def test_unexpected_default_setup_response_skips(
+    monkeypatch: pytest.MonkeyPatch, body: str, reason: str
 ) -> None:
-    api, _, warn = _run(monkeypatch, {_DEFAULT_SETUP: _cp(0, body)}, ["go"])
-    assert api.patches == [
-        {"state": "configured", "languages": ["go"], "query_suite": "extended"}
-    ]
-    assert warn == [
-        "Warning: could not read code scanning default setup: unexpected response; "
-        "using the standard payload."
-    ]
+    api, out, warn = _run(monkeypatch, {_DEFAULT_SETUP: _cp(0, body)}, ["go"])
+    assert api.patches == []
+    assert warn == [_setup_warn(reason)]
+    assert out == [_SETUP_SKIP]
 
 
-def test_configured_without_suite_or_languages(
+def test_configured_without_suite_keeps_suite_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    routes = {_DEFAULT_SETUP: _cp(0, json.dumps({"state": "configured"}))}
+    routes = {
+        _DEFAULT_SETUP: _cp(0, json.dumps({"state": "configured", "languages": []}))
+    }
     api, out, _ = _run(monkeypatch, routes, None)
     assert out == [
         "SKIP  code scanning default setup: already configured "
@@ -497,26 +563,38 @@ def test_configured_without_actions_adds_it_and_keeps_suite(
     ]
 
 
-def test_workflow_listing_failure_still_includes_actions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    routes = {
-        _WORKFLOWS: _cp(500, stderr='{"message":"Server Error"}'),
-        _DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"})),
-    }
-    api, _, _ = _run(monkeypatch, routes, ["go"])
-    assert api.patches == [
-        {
-            "state": "configured",
-            "languages": ["actions", "go"],
-            "query_suite": "extended",
-        }
-    ]
-
-
 def test_no_workflows_and_no_languages_keeps_bare_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     routes = {_DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"}))}
     api, _, _ = _run(monkeypatch, routes, None)
     assert api.patches == [{"state": "configured"}]
+
+
+def test_code_scanning_opt_out_makes_no_codeql_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#412's code_scanning: false still wins over the #406 planner."""
+    gate = create_ops.with_repo_gate_settings(
+        create_ops.GATE_PROFILES["rook"], code_scanning=False
+    )
+    api = _FakeApi({})
+    monkeypatch.setattr(create_ops, "_api", api)
+    lines: list[str] = []
+    create_ops._apply_settings(
+        repo_dir=Path("/tmp/repo"),
+        env={},
+        repo=_REPO,
+        dry_run=True,
+        out=lines.append,
+        warn=lines.append,
+        languages=["python"],
+        gate=gate,
+    )
+    codeql_lines = [
+        line for line in lines if "code scanning" in line or "code_scanning" in line
+    ]
+    assert codeql_lines == [f"[dry-run] {create_ops._CODE_SCANNING_SKIP_LINE}"]
+    assert all(
+        endpoint not in (_DEFAULT_SETUP, _WORKFLOWS) for _, endpoint, _ in api.calls
+    )
