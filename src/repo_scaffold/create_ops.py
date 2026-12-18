@@ -564,10 +564,12 @@ def _clear_legacy_branch_protection(
         return
 
     message = (cp.stderr or cp.stdout or "").strip().lower()
+    # Only GitHub's specific 404 messages mean "no protection". A bare
+    # "Not Found" can also be a token that cannot see the endpoint, so it
+    # goes to could-not-verify instead of PASS (Rook, #386).
     not_found_markers = (
         "branch not protected",
-        "not found",
-        "http 404",
+        "branch not found",
     )
     if any(marker in message for marker in not_found_markers):
         return
@@ -2100,10 +2102,12 @@ def _legacy_branch_protection_exists(
         return True
 
     message = (cp.stderr or cp.stdout or "").strip().lower()
+    # Only GitHub's specific 404 messages mean "no protection". A bare
+    # "Not Found" can also be a token that cannot see the endpoint, so it
+    # goes to could-not-verify instead of PASS (Rook, #386).
     not_found_markers = (
         "branch not protected",
-        "not found",
-        "http 404",
+        "branch not found",
     )
     if any(marker in message for marker in not_found_markers):
         return False

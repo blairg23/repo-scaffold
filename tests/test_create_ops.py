@@ -717,7 +717,7 @@ def test_ruleset_and_legacy_branch_helpers_cover_error_paths(
                 args=["gh"], returncode=0, stdout="", stderr=""
             ),
             subprocess.CompletedProcess(
-                args=["gh"], returncode=1, stdout="", stderr="not found"
+                args=["gh"], returncode=1, stdout="", stderr="Branch not found"
             ),
             subprocess.CompletedProcess(
                 args=["gh"], returncode=1, stdout="", stderr="boom"
@@ -3722,3 +3722,31 @@ def test_read_failure_reason_prefers_api_message() -> None:
     assert create_ops._read_failure_reason(raw, fallback="x") == "HTTP 500: oops"
     empty = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
     assert create_ops._read_failure_reason(empty, fallback="fallback") == "fallback"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        ("gh: Branch not protected (HTTP 404)", False),
+        ("gh: Branch not found (HTTP 404)", False),
+        ("gh: Not Found (HTTP 404)", None),
+        ("HTTP 404", None),
+    ],
+)
+def test_legacy_protection_bare_not_found_is_unverified(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, expected: bool | None
+) -> None:
+    # Rook #386: only GitHub's specific 404 messages mean "no protection".
+    monkeypatch.setattr(
+        create_ops,
+        "_api",
+        lambda **_k: subprocess.CompletedProcess(
+            args=["gh"], returncode=1, stdout="", stderr=stderr
+        ),
+    )
+    kwargs = dict(repo_dir=Path("/tmp/r"), env={}, repo="a/r", default_branch="main")
+    if expected is None:
+        with pytest.raises(create_ops.CouldNotVerifyError):
+            create_ops._legacy_branch_protection_exists(**kwargs)  # type: ignore[arg-type]
+    else:
+        assert create_ops._legacy_branch_protection_exists(**kwargs) is expected  # type: ignore[arg-type]

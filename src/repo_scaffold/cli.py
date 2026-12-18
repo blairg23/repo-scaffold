@@ -1043,6 +1043,11 @@ def build_parser() -> argparse.ArgumentParser:
     check = subparsers.add_parser(
         "check",
         help="Check GitHub settings/capabilities for drift",
+        description=(
+            "Exit codes for check rules/settings: 0 all checks pass, 1 drift found, "
+            "3 at least one check could not be verified. 3 outranks 1: if any check "
+            "is UNKNOWN the exit is 3 even when drift was also found."
+        ),
     )
     check_sub = check.add_subparsers(
         dest="check_command",
