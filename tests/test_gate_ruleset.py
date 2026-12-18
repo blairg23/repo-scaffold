@@ -1959,7 +1959,7 @@ def test_cli_check_gate_default_branch(
     assert fake.writes == []
 
 
-# --- code_quality skipped like apply does (#401) ----------------------------
+# --- code_quality: strict, with a repo-config / flag opt-out (#403) ---------
 
 
 def _without_code_quality(live: dict[str, object]) -> dict[str, object]:
@@ -1969,44 +1969,80 @@ def _without_code_quality(live: dict[str, object]) -> dict[str, object]:
     return live
 
 
-def test_check_gate_default_branch_missing_code_quality_is_note_not_drift(
+def _wrong_code_quality(live: dict[str, object]) -> dict[str, object]:
+    for rule in live["rules"]:  # type: ignore[union-attr]
+        if rule["type"] == "code_quality":
+            rule["parameters"] = {
+                "code_quality_tools": [{"tool": "CodeQL", "severity": "errors"}]
+            }
+    return live
+
+
+def _check_default_opt(
+    fake: FakeGitHub, lines: list[str], opt_out: str | None
+) -> create_ops.GateCheckSummary:
+    return create_ops._check_gate_ruleset(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        branch="main",
+        gate=ROOK,
+        out=lines.append,
+        languages=["go"],
+        code_quality_opt_out=opt_out,
+    )
+
+
+def test_check_gate_default_branch_missing_code_quality_is_drift(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = FakeGitHub([_without_code_quality(_live_default())])
     monkeypatch.setattr(create_ops, "_api", fake)
     lines: list[str] = []
     summary = _check_default(fake, lines)
+    assert summary.exit_code == 1
+    assert summary.drifts == ("missing rule: code_quality",)
+    assert "DRIFT default-branch ruleset: missing rule: code_quality" in lines
+    assert not any(line.startswith(("SKIP", "NOTE")) for line in lines)
+    _only_gets(fake)
+
+
+@pytest.mark.parametrize("source", [".repo-scaffold.yml", "--no-code-quality"])
+def test_check_gate_default_branch_opted_out_missing_code_quality_is_skip(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    fake = FakeGitHub([_without_code_quality(_live_default())])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check_default_opt(fake, lines, source)
     assert summary.exit_code == 0, summary.drifts
-    assert f"NOTE  default-branch ruleset: {create_ops._CODE_QUALITY_NOTE}" in lines
+    assert f"SKIP  code_quality: disabled by {source}" in lines
     assert "PASS  default-branch ruleset" in lines
     _only_gets(fake)
 
 
-def test_check_gate_default_branch_wrong_code_quality_still_drifts(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("source", [None, ".repo-scaffold.yml", "--no-code-quality"])
+def test_check_gate_default_branch_wrong_code_quality_always_drifts(
+    monkeypatch: pytest.MonkeyPatch, source: str | None
 ) -> None:
-    live = _live_default()
-    for rule in live["rules"]:  # type: ignore[union-attr]
-        if rule["type"] == "code_quality":
-            rule["parameters"] = {
-                "code_quality_tools": [{"tool": "CodeQL", "severity": "errors"}]
-            }
-    fake = FakeGitHub([live])
+    fake = FakeGitHub([_wrong_code_quality(_live_default())])
     monkeypatch.setattr(create_ops, "_api", fake)
     lines: list[str] = []
-    summary = _check_default(fake, lines)
+    summary = _check_default_opt(fake, lines, source)
     assert summary.exit_code == 1
-    assert not any(line.startswith("NOTE") for line in lines)
+    assert any(d.startswith("code_quality.code_quality_tools") for d in summary.drifts)
+    assert not any(line.startswith("SKIP") for line in lines)
+    _only_gets(fake)
 
 
-def test_check_gate_default_branch_no_code_quality_still_checks_the_rest(
+def test_check_gate_default_branch_opted_out_still_checks_the_rest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     live = _without_code_quality(_live_default())
     _set_pr_param(live, "required_approving_review_count", 0)
     fake = FakeGitHub([live])
     monkeypatch.setattr(create_ops, "_api", fake)
-    summary = _check_default(fake, [])
+    summary = _check_default_opt(fake, [], ".repo-scaffold.yml")
     assert summary.exit_code == 1
     assert any(
         d.startswith("pull_request.required_approving_review_count expected 1 got 0")
@@ -2014,14 +2050,33 @@ def test_check_gate_default_branch_no_code_quality_still_checks_the_rest(
     ), summary.drifts
 
 
-def test_check_gate_merge_gate_branch_never_prints_code_quality_note(
+def test_check_gate_opted_out_with_rule_present_passes_without_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeGitHub([_live_default()])
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    assert _check_default_opt(fake, lines, "--no-code-quality").exit_code == 0
+    assert not any(line.startswith("SKIP") for line in lines)
+
+
+def test_check_gate_merge_gate_branch_never_prints_code_quality_skip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = FakeGitHub([_our_gate(rid=7)])
     monkeypatch.setattr(create_ops, "_api", fake)
     lines: list[str] = []
-    assert _check(fake, lines).exit_code == 0
-    assert not any(line.startswith("NOTE") for line in lines)
+    summary = create_ops._check_gate_ruleset(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        branch=PILOT,
+        gate=ROOK,
+        out=lines.append,
+        code_quality_opt_out="--no-code-quality",
+    )
+    assert summary.exit_code == 0
+    assert not any(line.startswith(("SKIP", "NOTE")) for line in lines)
 
 
 def test_lacks_code_quality_rule() -> None:
@@ -2032,12 +2087,174 @@ def test_lacks_code_quality_rule() -> None:
     assert not create_ops._lacks_code_quality_rule({})
 
 
+def _clone_with_config(tmp_path: Path, config: str | None) -> Path:
+    repo_dir = tmp_path / "clone"
+    (repo_dir / ".git").mkdir(parents=True)
+    (repo_dir / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/acme/r.git\n'
+    )
+    if config is not None:
+        (repo_dir / ".repo-scaffold.yml").write_text(config)
+    return repo_dir
+
+
+def test_cli_check_gate_missing_code_quality_is_drift_without_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(_clone_with_config(tmp_path, None))
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    fake = _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go", "--gate", "rook"]) == 1
+    out = capsys.readouterr().out
+    assert "DRIFT default-branch ruleset: missing rule: code_quality" in out
+    assert "SKIP" not in out
+    assert fake.writes == []
+
+
+def test_cli_check_gate_config_opt_out_names_config(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(_clone_with_config(tmp_path, "code_quality: false\n"))
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    fake = _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go", "--gate", "rook"]) == 0
+    out = capsys.readouterr().out
+    assert "SKIP  code_quality: disabled by .repo-scaffold.yml" in out
+    assert "PASS  default-branch ruleset" in out
+    assert fake.writes == []
+
+
+def test_cli_check_gate_config_ignored_outside_a_verified_clone(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    # A config in a directory that is not a clone of acme/r is not trusted.
+    (tmp_path / ".repo-scaffold.yml").write_text("code_quality: false\n")
+    monkeypatch.chdir(tmp_path)
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go"]) == 1
+    assert "missing rule: code_quality" in capsys.readouterr().out
+
+
+def test_cli_check_gate_flag_opt_out_names_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    # The flag wins over (and does not need) the config.
+    monkeypatch.chdir(_clone_with_config(tmp_path, "code_quality: false\n"))
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    fake = _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go", "--no-code-quality"]) == 0
+    out = capsys.readouterr().out
+    assert "SKIP  code_quality: disabled by --no-code-quality" in out
+    assert fake.writes == []
+
+
+def test_cli_check_gate_wrong_code_quality_drifts_even_with_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(_clone_with_config(tmp_path, "code_quality: false\n"))
+    argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
+    fake = _cli_remove_setup(monkeypatch, [_wrong_code_quality(_live_default())])
+    assert main([*argv, "--languages", "go", "--no-code-quality"]) == 1
+    assert "code_quality.code_quality_tools" in capsys.readouterr().out
+    assert fake.writes == []
+
+
 def test_cli_check_gate_accepts_gate_alias(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     argv = ["check", "gate", "--repo", "acme/r", "--branch", "main"]
-    _cli_remove_setup(monkeypatch, [_without_code_quality(_live_default())])
+    _cli_remove_setup(monkeypatch, [_live_default()])
     assert main([*argv, "--languages", "go", "--gate", "rook"]) == 0
-    out = capsys.readouterr().out
-    assert "NOTE  default-branch ruleset: code_quality rule absent" in out
-    assert "PASS  default-branch ruleset" in out
+    assert "PASS  default-branch ruleset" in capsys.readouterr().out
+
+
+def test_cli_check_and_apply_rules_pass_code_quality_opt_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def _capture(**kw: object) -> object:
+        calls.append(kw)
+        return create_ops.SettingsCheckSummary(
+            repo="acme/r", passed=1, failed=0, skipped=0, drifts=(), unverified=()
+        )
+
+    monkeypatch.setattr("repo_scaffold.cli.apply_repository_settings", _capture)
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _capture)
+    monkeypatch.chdir(_clone_with_config(tmp_path, "code_quality: false\n"))
+    for cmd in ("apply", "check"):
+        calls.clear()
+        assert main([cmd, "rules", "--repo", "acme/r"]) == 0
+        assert calls[-1]["code_quality_opt_out"] == ".repo-scaffold.yml"
+        calls.clear()
+        assert main([cmd, "rules", "--repo", "acme/r", "--no-code-quality"]) == 0
+        assert calls[-1]["code_quality_opt_out"] == "--no-code-quality"
+    monkeypatch.chdir(_clone_with_config(tmp_path / "strict", None))
+    for cmd in ("apply", "check"):
+        calls.clear()
+        assert main([cmd, "rules", "--repo", "acme/r"]) == 0
+        assert "code_quality_opt_out" not in calls[-1]
+
+
+def test_apply_rules_with_opt_out_sends_fallback_payload_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for rulesets, method in (([], "POST"), ([_live_default()], "PUT")):
+        fake = FakeGitHub(rulesets)
+        monkeypatch.setattr(create_ops, "_api", fake)
+        lines: list[str] = []
+        warnings: list[str] = []
+        create_ops._sync_default_branch_ruleset(
+            repo_dir=Path("."),
+            env={},
+            repo="acme/r",
+            out=lines.append,
+            warn=warnings.append,
+            languages=["go"],
+            gate=ROOK,
+            code_quality_opt_out=".repo-scaffold.yml",
+        )
+        assert len(fake.writes) == 1, fake.writes
+        sent_method, _endpoint, body = fake.writes[0]
+        assert sent_method == method
+        assert body == json.loads(
+            create_ops._default_branch_ruleset_payload(
+                languages=["go"], include_code_quality=False, gate=ROOK
+            )
+        )
+        assert "SKIP  code_quality: disabled by .repo-scaffold.yml" in lines
+        assert warnings == []
+
+
+def test_apply_rules_rejection_warning_points_at_config_key() -> None:
+    warning = create_ops._CODE_QUALITY_REJECTED_WARNING
+    assert "code_quality: false" in warning
+    assert ".repo-scaffold.yml" in warning
+
+
+def test_apply_settings_dry_run_with_opt_out_omits_code_quality() -> None:
+    lines: list[str] = []
+    create_ops._apply_settings(
+        repo_dir=Path("."),
+        env={},
+        repo="acme/r",
+        dry_run=True,
+        out=lines.append,
+        warn=lines.append,
+        gate=ROOK,
+        code_quality_opt_out="--no-code-quality",
+    )
+    text = "\n".join(lines)
+    assert "[dry-run] SKIP  code_quality: disabled by --no-code-quality" in text
+    assert '"code_quality"' not in text

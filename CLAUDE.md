@@ -168,7 +168,12 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base -
 # checks from --languages, else repo config/detection).
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
 poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages go] [--approvals N]
-# A missing code_quality rule prints NOTE, not drift (apply skips it where GitHub rejects it, #401). --gate = --profile.
+# A missing code_quality rule is drift (check gate on the default branch, check rules) unless
+# the repo opts out: `code_quality: false` in its own .repo-scaffold.yml (read only from a
+# verified clone) or one-off --no-code-quality (check gate/rules, apply rules). Then it prints
+# `SKIP  code_quality: disabled by .repo-scaffold.yml` (or `by --no-code-quality`); apply rules
+# sends the ruleset without code_quality directly. A wrong code_quality rule is always drift (#403).
+# --gate = --profile.
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]

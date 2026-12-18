@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from repo_scaffold.project_config import (
     CONFIG_FILENAME,
     DEFAULT_WORKFLOW_MAPPINGS,
@@ -18,6 +20,7 @@ from repo_scaffold.project_config import (
     resolve_languages_for_repo,
     save_config,
 )
+from repo_scaffold.project_config import _parse_yaml_config, code_quality_opt_out
 
 
 def test_default_config_has_seven_statuses() -> None:
@@ -237,3 +240,91 @@ def test_resolve_languages_for_repo_detects_from_matching_clone(
     _write_git_config(tmp_path, "https://github.com/acme/widgets.git")
     (tmp_path / "pyproject.toml").write_text("[tool.poetry]\n", encoding="utf-8")
     assert resolve_languages_for_repo(tmp_path, "acme/widgets") == ["python"]
+
+
+# --- code_quality opt-out (#403) --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", True),
+        ("code_quality: false\n", False),
+        ("code_quality: False  # repo not eligible\n", False),
+        ('code_quality: "no"\n', False),
+        ("code_quality: off\n", False),
+        ("code_quality: true\n", True),
+        ("code_quality:\n", True),
+        ("code_quality: flase\n", True),
+        ("project:\n  code_quality: false\n", True),
+    ],
+)
+def test_parse_code_quality_key(text: str, expected: bool) -> None:
+    assert _parse_yaml_config(text).code_quality is expected
+
+
+def test_code_quality_key_keeps_project_section(tmp_path: Path) -> None:
+    cfg = default_config()
+    cfg.languages = ["python"]
+    cfg.code_quality = False
+    save_config(cfg, tmp_path / CONFIG_FILENAME)
+    text = (tmp_path / CONFIG_FILENAME).read_text()
+    assert text.rstrip().endswith("code_quality: false")
+    loaded = load_config(tmp_path)
+    assert loaded.languages == ["python"]
+    assert loaded.code_quality is False
+    assert loaded.statuses == cfg.statuses
+    # Key before the project section does not swallow it either.
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: false\n" + text)
+    assert load_config(tmp_path).languages == ["python"]
+
+
+def test_save_config_omits_code_quality_when_default(tmp_path: Path) -> None:
+    save_config(default_config(), tmp_path / CONFIG_FILENAME)
+    assert "code_quality" not in (tmp_path / CONFIG_FILENAME).read_text()
+
+
+def test_code_quality_opt_out_flag_wins(tmp_path: Path) -> None:
+    assert (
+        code_quality_opt_out(tmp_path, "acme/widgets", flag=True) == "--no-code-quality"
+    )
+
+
+def test_code_quality_opt_out_from_verified_clone(tmp_path: Path) -> None:
+    _write_git_config(tmp_path, "https://github.com/acme/widgets.git")
+    assert code_quality_opt_out(tmp_path, "acme/widgets") is None
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: true\n")
+    assert code_quality_opt_out(tmp_path, "acme/widgets") is None
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: false\n")
+    assert code_quality_opt_out(tmp_path, "acme/widgets") == CONFIG_FILENAME
+
+
+def test_code_quality_opt_out_ignores_unverified_dir(tmp_path: Path) -> None:
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: false\n")
+    assert code_quality_opt_out(tmp_path, "acme/widgets") is None
+    _write_git_config(tmp_path, "https://github.com/other/unrelated.git")
+    assert code_quality_opt_out(tmp_path, "acme/widgets") is None
+
+
+def test_code_quality_opt_out_ignores_parent_dir_config(tmp_path: Path) -> None:
+    # Only the clone root counts; no walking up into a parent's config.
+    (tmp_path / CONFIG_FILENAME).write_text("code_quality: false\n")
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _write_git_config(clone, "https://github.com/acme/widgets.git")
+    assert code_quality_opt_out(clone, "acme/widgets") is None
+
+
+def test_local_dir_matches_repo_linked_worktree(tmp_path: Path) -> None:
+    main_clone = tmp_path / "main"
+    main_clone.mkdir()
+    _write_git_config(main_clone, "https://github.com/acme/widgets.git")
+    wt_gitdir = main_clone / ".git" / "worktrees" / "wt"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+    assert local_dir_matches_repo(wt, "acme/widgets") is True
+    (wt / ".git").write_text("not a gitdir line\n")
+    assert local_dir_matches_repo(wt, "acme/widgets") is False

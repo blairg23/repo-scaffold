@@ -1,0 +1,4 @@
+# repo-scaffold settings for this repo (see README).
+# code_quality: false opts out of the code_quality ruleset rule: GitHub rejects it
+# on this repo, so check gate/rules print SKIP instead of drift (#403).
+code_quality: false

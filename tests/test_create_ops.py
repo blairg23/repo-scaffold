@@ -385,8 +385,11 @@ def test_compare_ruleset_against_baseline_reports_multiple_drifts() -> None:
     assert "pull_request.required_approving_review_count expected 0 got 2" in drifts
     assert any("pull_request.allowed_merge_methods" in item for item in drifts)
     assert any("code_scanning.code_scanning_tools" in item for item in drifts)
-    # A missing code_quality rule is a NOTE, not drift (#401).
-    assert "missing rule: code_quality" not in drifts
+    # A missing code_quality rule is drift on every managed ruleset (#403).
+    assert any(
+        d.endswith("missing rule: code_quality") and "repo-scaffold default" in d
+        for d in drifts
+    ), drifts
     assert "missing rule: required_status_checks" in drifts
     assert (
         "copilot_code_review.review_draft_pull_requests expected True got False"
@@ -1682,11 +1685,9 @@ def test_check_settings_reports_clean_public_repo(
     assert "PASS  dependabot version updates" in lines
 
 
-def test_check_settings_missing_code_quality_is_note_not_drift(
+def _settings_without_code_quality(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # apply rules drops code_quality where GitHub rejects it (#401).
-    lines: list[str] = []
     ruleset = json.loads(
         create_ops._default_branch_ruleset_payload(include_code_quality=False)
     )
@@ -1711,15 +1712,40 @@ def test_check_settings_missing_code_quality_is_note_not_drift(
     monkeypatch.setattr(
         create_ops, "_optional_endpoint_feature_enabled", lambda **_: (True, "enabled")
     )
+
+
+def test_check_settings_missing_code_quality_is_drift_without_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Strict by default (#403): no opt-out, no code_quality rule = drift.
+    _settings_without_code_quality(monkeypatch)
+    lines: list[str] = []
     summary = create_ops._check_settings(
         repo_dir=Path("/tmp/repo"), env={}, repo="acme/repo", out=lines.append
     )
+    assert summary.failed == 1
+    assert summary.drifts == (
+        "managed default-branch ruleset: missing rule: code_quality",
+    )
+    assert not any(line.startswith(("SKIP", "NOTE")) for line in lines)
+
+
+@pytest.mark.parametrize("source", [".repo-scaffold.yml", "--no-code-quality"])
+def test_check_settings_missing_code_quality_opted_out_is_skip(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _settings_without_code_quality(monkeypatch)
+    lines: list[str] = []
+    summary = create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"),
+        env={},
+        repo="acme/repo",
+        out=lines.append,
+        code_quality_opt_out=source,
+    )
     assert summary.failed == 0
     assert summary.drifts == ()
-    assert (
-        f"NOTE  managed default-branch ruleset: {create_ops._CODE_QUALITY_NOTE}"
-        in lines
-    )
+    assert f"SKIP  code_quality: disabled by {source}" in lines
     assert "PASS  managed default-branch ruleset" in lines
 
 
