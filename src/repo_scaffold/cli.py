@@ -26,6 +26,7 @@ from .create_ops import GATE_STATUS_CONTEXTS
 from .create_ops import (
     ConfigsCheckSummary,
     ConfigsSyncResult,
+    CouldNotVerifyError,
     CreateSummary,
     SettingsCheckSummary,
     TemplatesCheckSummary,
@@ -1042,6 +1043,11 @@ def build_parser() -> argparse.ArgumentParser:
     check = subparsers.add_parser(
         "check",
         help="Check GitHub settings/capabilities for drift",
+        description=(
+            "Exit codes for check rules/settings: 0 all checks pass, 1 drift found, "
+            "3 at least one check could not be verified. 3 outranks 1: if any check "
+            "is UNKNOWN the exit is 3 even when drift was also found."
+        ),
     )
     check_sub = check.add_subparsers(
         dest="check_command",
@@ -2407,6 +2413,24 @@ def _make_stdio_unicode_safe() -> None:
             continue
 
 
+# Exit code when at least one settings check could not be read (403/404/error).
+# Distinct from 1 (drift found) so CI and callers never mistake it for clean (#382).
+EXIT_COULD_NOT_VERIFY = 3
+
+
+def _settings_check_exit_code(*, failed: int, unverified: int, errors: int) -> int:
+    if unverified:
+        return EXIT_COULD_NOT_VERIFY
+    if failed or errors:
+        return 1
+    return 0
+
+
+def _print_unverified(summary: SettingsCheckSummary) -> None:
+    if summary.unverified:
+        print(f"  checks unverified: {len(summary.unverified)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     _make_stdio_unicode_safe()
     _seed_env_from_dotenv(Path.cwd() / ".env")
@@ -3004,6 +3028,7 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
         total_failed = 0
+        total_unverified = 0
         for target_repo, repo_dir in targets:
             check_gate_kwargs = {"gate": check_gate} if check_gate else {}
             try:
@@ -3018,6 +3043,10 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     **check_gate_kwargs,
                 )
+            except CouldNotVerifyError as exc:
+                print(f"could not verify {target_repo}: {exc}", file=sys.stderr)
+                total_unverified += 1
+                continue
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 total_failed += 1
@@ -3029,9 +3058,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  checks passed: {check_summary.passed}")
             print(f"  checks failed: {check_summary.failed}")
             print(f"  checks skipped: {check_summary.skipped}")
+            _print_unverified(check_summary)
             print(f"  drift items: {len(check_summary.drifts)}")
             total_failed += check_summary.failed
-        return 1 if total_failed > 0 else 0
+            total_unverified += len(check_summary.unverified)
+        return _settings_check_exit_code(
+            failed=total_failed, unverified=total_unverified, errors=0
+        )
 
     if ns.mode == "check" and ns.check_command == "templates":
         targets, targets_error = _resolve_repo_targets(ns)
@@ -3075,6 +3108,9 @@ def main(argv: list[str] | None = None) -> int:
                 out=print,
                 languages=list(langs) if langs else None,
             )
+        except CouldNotVerifyError as exc:
+            print(f"could not verify {ns.repo}: {exc}", file=sys.stderr)
+            return EXIT_COULD_NOT_VERIFY
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -3087,8 +3123,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  checks passed: {settings_summary.passed}")
         print(f"  checks failed: {settings_summary.failed}")
         print(f"  checks skipped: {settings_summary.skipped}")
+        _print_unverified(settings_summary)
         print(f"  drift items: {len(settings_summary.drifts)}")
-        return 1 if settings_summary.failed > 0 else 0
+        return _settings_check_exit_code(
+            failed=settings_summary.failed,
+            unverified=len(settings_summary.unverified),
+            errors=0,
+        )
 
     if ns.mode == "check" and ns.check_command == "configs":
         targets, targets_error = _resolve_repo_targets(ns)
@@ -3234,6 +3275,7 @@ def main(argv: list[str] | None = None) -> int:
 
         drifted: list[tuple[str, Path]] = []
         errors = 0
+        unverified = 0
         for target_repo, repo_dir in targets:
             try:
                 drift_summary: SettingsCheckSummary = check_repository_settings(
@@ -3248,20 +3290,34 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     ),
                 )
+            except CouldNotVerifyError as exc:
+                print(f"could not verify {target_repo}: {exc}", file=sys.stderr)
+                unverified += 1
+                continue
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 errors += 1
                 continue
-            print(
-                f"  {target_repo}: {drift_summary.failed} drifted, {len(drift_summary.drifts)} drift items"
-            )
+            line = f"  {target_repo}: {drift_summary.failed} drifted, {len(drift_summary.drifts)} drift items"
+            if drift_summary.unverified:
+                line += f", {len(drift_summary.unverified)} could not verify"
+            print(line)
+            unverified += len(drift_summary.unverified)
             if drift_summary.failed > 0:
                 drifted.append((target_repo, repo_dir))
 
         if not drifted:
             print()
-            print("No drift found. Nothing to apply.")
-            return 1 if errors else 0
+            if unverified:
+                print(
+                    f"No drift found in the checks that could be read; {unverified} "
+                    "could not be verified. Nothing to apply."
+                )
+            else:
+                print("No drift found. Nothing to apply.")
+            return _settings_check_exit_code(
+                failed=0, unverified=unverified, errors=errors
+            )
 
         print()
         applied = 0
@@ -3294,7 +3350,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  repos checked: {len(targets)}")
         print(f"  repos drifted: {len(drifted)}")
         print(f"  repos applied: {applied}")
-        return 1 if errors else 0
+        if unverified:
+            print(f"  checks unverified: {unverified}")
+        return _settings_check_exit_code(failed=0, unverified=unverified, errors=errors)
 
     if ns.mode == "sync" and ns.sync_command == "templates":
         targets, targets_error = _resolve_repo_targets(ns)

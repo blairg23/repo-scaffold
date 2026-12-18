@@ -1433,7 +1433,7 @@ def test_cli_check_gate_exit_codes(
     fake.fail_list = "HTTP 502: Bad Gateway"
     assert main(argv) == 3
     out = capsys.readouterr().out
-    assert "could not verify: HTTP 502: Bad Gateway" in out
+    assert "could not verify: rulesets read failed: HTTP 502: Bad Gateway" in out
     assert "checks unverified: 1" in out
     assert fake.writes == []
 
