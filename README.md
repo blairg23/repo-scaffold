@@ -313,6 +313,7 @@ check the body against the target repo's issue/PR templates *before* any write t
 Every `## ` heading of the template must be present and in order (emoji/case ignored),
 an Acceptance Criteria section needs at least one `- [ ]` item, and every literal heading
 the repo's `validate-issue.yml` / `validate-pr.yml` Action requires must appear verbatim.
+Text inside `<!-- ... -->` comments does not count, so a commented-out template does not pass.
 On failure the command exits 2, lists the missing sections and sends nothing. A repo
 without templates is checked against repo-scaffold's bundled templates. `issue template` /
 `pr template` print the exact template to start from. Bypass only with

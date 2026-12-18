@@ -225,6 +225,16 @@ def _section_text(body_lines: list[str], start: int, heading_idx: list[int]) -> 
 
 
 def check_body(body: str, template: Template) -> BodyCheck:
+    """Check ``body`` against ``template``.
+
+    HTML comments are removed first, so a heading or checkbox that only
+    exists inside ``<!-- ... -->`` does not count (Rook, #385).
+    """
+    return _check_visible(_strip_comments(body), template)
+
+
+def _check_visible(body: str, template: Template) -> BodyCheck:
+    """``check_body`` on a body whose HTML comments are already removed."""
     result = BodyCheck(template=template)
     required = template_headings(template.text)
     body_lines = body.splitlines()
@@ -247,9 +257,7 @@ def check_body(body: str, template: Template) -> BodyCheck:
             last_pos, last_name = pos, raw
 
         if "acceptance criteria" in key:
-            section = _strip_comments(
-                _section_text(body_lines, pos, [i for i, _ in body_heads])
-            )
+            section = _section_text(body_lines, pos, [i for i, _ in body_heads])
             if not _CHECKBOX_RE.search(section):
                 result.problems.append(
                     f"## {raw} has no checkbox item (e.g. `- [ ] something`)"
@@ -448,14 +456,19 @@ def pick_templates(
 def validate(
     body: str, tset: TemplateSet, candidates: list[Template]
 ) -> tuple[BodyCheck, list[str]]:
-    """Best template match and the server-required headings missing from the body."""
-    checks = [check_body(body, t) for t in candidates]
+    """Best template match and the server-required headings missing from the body.
+
+    Both checks use the body with HTML comments removed: a required heading
+    that only appears inside ``<!-- ... -->`` counts as missing.
+    """
+    visible = _strip_comments(body)
+    checks = [_check_visible(visible, t) for t in candidates]
     best = min(checks, key=lambda c: c.score)
     for c in checks:
         if c.ok:
             best = c
             break
-    server_missing = [h for h in tset.server_required if h not in body]
+    server_missing = [h for h in tset.server_required if h not in visible]
     return best, server_missing
 
 

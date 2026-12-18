@@ -583,6 +583,69 @@ def test_unclosed_comment_hides_rest_like_github() -> None:
     assert bv.template_headings("## A\n<!-- x --> \n## B\n") == ["A", "B"]
 
 
+# --- HTML comments never satisfy the gate (Rook + Codex, #385) ----------------
+
+
+def test_headings_inside_comment_do_not_count() -> None:
+    tpl = bv.Template(path="t.md", text="## Title\n## Summary\n")
+    res = bv.check_body("<!--\n## Title\n## Summary\n-->", tpl)
+    assert not res.ok
+    assert res.missing == ["## Title", "## Summary"]
+
+    pr_tpl = bv.Template(path="pr.md", text="## Description\n")
+    assert bv.check_body("<!--\n## Description\n-->", pr_tpl).missing == [
+        "## Description"
+    ]
+    # The same headings outside the comment still pass.
+    assert bv.check_body("<!-- note -->\n## Title\n## Summary\n", tpl).ok
+
+
+def test_full_template_inside_comment_refused() -> None:
+    tpl = bv.Template(path="t.md", text=TICKET)
+    res = bv.check_body("<!--\n" + GOOD_TICKET + "-->\n", tpl)
+    assert len(res.missing) == 10
+
+
+def test_checkbox_only_inside_comment_does_not_count() -> None:
+    tpl = bv.Template(path="t.md", text=TICKET)
+    hidden = GOOD_TICKET.replace("- [ ] it works", "<!--\n- [ ] it works\n-->")
+    res = bv.check_body(hidden, tpl)
+    assert res.problems and "Acceptance Criteria" in res.problems[0]
+    assert not res.missing
+
+
+def test_server_required_heading_only_in_comment_is_missing() -> None:
+    tset = bv.TemplateSet(
+        kind="issue",
+        repo="acme/repo",
+        source="repo",
+        templates=[bv.Template(path="t.md", text=TICKET)],
+        server_required=["## 🧾 Title", "## 🧠 Summary"],
+    )
+    # "## Summary" satisfies the template (emoji ignored); the literal the
+    # Action needs exists only inside a comment, so it must count as missing.
+    body = GOOD_TICKET.replace("## 🧠 Summary", "## Summary\n<!-- ## 🧠 Summary -->")
+    best, server_missing = bv.validate(body, tset, tset.templates)
+    assert best.ok
+    assert server_missing == ["## 🧠 Summary"]
+
+    best, server_missing = bv.validate(GOOD_TICKET, tset, tset.templates)
+    assert best.ok and server_missing == []
+
+
+def test_issue_create_commented_template_refused_without_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, writes: list[Any]
+) -> None:
+    _use(monkeypatch, FakeRepo(RS_FILES))
+    body = "<!--\n" + GOOD_TICKET + "-->\nJust do it.\n"
+    rc = main(
+        ["issue", "create", "--repo", "acme/repo", "--title", "t",
+         "--body-file", _body_file(tmp_path, body)]
+    )  # fmt: skip
+    assert rc == 2
+    assert writes == []
+
+
 def test_server_required_parser_linear_and_same_results() -> None:
     import time
 

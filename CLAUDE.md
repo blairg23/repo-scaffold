@@ -51,9 +51,10 @@ Before writing any code, verify every item below. These are non-negotiable and a
 # Issues
 poetry run repo-scaffold issue view --repo OWNER/REPO --issue-number N [--json]
 poetry run repo-scaffold issue list --repo OWNER/REPO [--state open|closed|all] [--label LABEL] [--json]
-poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT"] [--label L] [--assignee U]
+poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT" | --body-file F] [--template ticket|epic] [--label L] [--assignee U]
+poetry run repo-scaffold issue template --repo OWNER/REPO [--kind ticket|epic]
 poetry run repo-scaffold issue close --repo OWNER/REPO --issue-number N
-poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT"]
+poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold issue comment --repo OWNER/REPO --issue-number N --body "TEXT"
 poetry run repo-scaffold issue label --repo OWNER/REPO --issue-number N [--add L] [--remove L]
 poetry run repo-scaffold issue assign --repo OWNER/REPO --issue-number N [--add USER] [--remove USER]
@@ -63,8 +64,9 @@ poetry run repo-scaffold pr list --repo OWNER/REPO [--json]
 poetry run repo-scaffold pr view --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
-poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT"] [--draft]
-poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
+poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT" | --body-file F] [--draft]
+poetry run repo-scaffold pr template --repo OWNER/REPO
+poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
@@ -161,6 +163,17 @@ poetry run repo-scaffold repo archive --repo OWNER/REPO [--yes]
 poetry run repo-scaffold delete --owner OWNER --prefix PREFIX [--exact NAME] [--apply] [--yes]
 poetry run repo-scaffold delete --local-only --local-root PATH   # no token needed
 ```
+
+### Body check on issue/PR create and update (#359)
+
+`issue create`, `issue update --body`, `pr create` and `pr update --body` refuse (exit 2,
+nothing sent) a body that misses the target repo's template: every `## ` heading in order
+(emoji/case ignored), at least one `- [ ]` item under Acceptance Criteria, and every literal
+heading the repo's validate-issue/validate-pr Action requires. Text inside `<!-- ... -->`
+comments does not count. Repos without templates are checked against the bundled ones.
+Recovery: print the template with `issue template` / `pr template`, fill in every section,
+and pass it with `--body-file`. Bypass only with `--skip-template-check --reason "why"`
+(the reason is required and is appended to the body).
 
 ## PR Conventions
 

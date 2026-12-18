@@ -236,8 +236,9 @@ encoding and prints unrepresentable characters as `?`. See README "Output encodi
 ```bash
 poetry run repo-scaffold issue view   --repo OWNER/REPO --issue-number N [--json]
 poetry run repo-scaffold issue list   --repo OWNER/REPO [--state open|closed|all] [--label LABEL] [--json]
-poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT"] [--label L] [--assignee U]
-poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT"] [--state open|closed]
+poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT" | --body-file F] [--template ticket|epic] [--label L] [--assignee U]
+poetry run repo-scaffold issue template --repo OWNER/REPO [--kind ticket|epic]
+poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT" | --body-file F] [--state open|closed]
 poetry run repo-scaffold issue close  --repo OWNER/REPO --issue-number N
 poetry run repo-scaffold issue comment --repo OWNER/REPO --issue-number N --body "TEXT"
 poetry run repo-scaffold issue label  --repo OWNER/REPO --issue-number N [--add L] [--remove L]
@@ -249,8 +250,9 @@ poetry run repo-scaffold issue assign --repo OWNER/REPO --issue-number N [--add 
 ```bash
 poetry run repo-scaffold pr list    --repo OWNER/REPO [--json]
 poetry run repo-scaffold pr view    --repo OWNER/REPO --pr-number N [--json]
-poetry run repo-scaffold pr create  --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT"] [--draft]
-poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
+poetry run repo-scaffold pr create  --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT" | --body-file F] [--draft]
+poetry run repo-scaffold pr template --repo OWNER/REPO
+poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
@@ -259,6 +261,18 @@ poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 
 
 `pr wait` polls until all checks pass (exit 0), any check fails (exit 1), or the timeout
 is reached (exit 2, default 30 min). Use it to block an agent loop on CI.
+
+**Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
+check the body against the target repo's issue/PR templates *before* any write to GitHub.
+Every `## ` heading of the template must be present and in order (emoji/case ignored), an
+Acceptance Criteria section needs at least one `- [ ]` item, and every literal heading the
+repo's `validate-issue.yml` / `validate-pr.yml` Action requires must appear verbatim. Text
+inside `<!-- ... -->` comments does not count, so a commented-out template does not pass.
+On failure the command exits 2, lists what is missing and sends nothing. A repo without
+templates is checked against repo-scaffold's bundled templates. Start from the exact
+template with `issue template` / `pr template`, fill it in, and pass it with `--body-file`.
+Bypass only with `--skip-template-check --reason "why"` (aliases `--skip-body-check`,
+`--no-validate`); the reason is required and is appended to the body.
 
 > Never call `pr merge` -- only CODEOWNERS may merge. See CLAUDE.md.
 
