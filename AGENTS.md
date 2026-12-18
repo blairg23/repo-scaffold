@@ -368,6 +368,15 @@ poetry run repo-scaffold apply templates --path . --name NAME --owner OWNER
 
 # Check branch protection rules
 poetry run repo-scaffold check rules --repo OWNER/REPO
+# Outcomes for check rules / check settings and the check half of sync rules:
+#   PASS <check>      verified OK
+#   DRIFT <check>: <detail>   verified drift
+#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (403, e.g.
+#                     rulesets on a private personal repo without GitHub Pro; an unexpected
+#                     404; a network error; a bad response). Never reported as PASS.
+# Exit codes: 0 all checks pass, 1 drift found, 3 at least one check could not be verified.
+# 3 outranks 1: any UNKNOWN exits 3 even when drift was also found, so CI never treats a
+# partly unread repo as clean. Treat exit 3 as "fix access or check by hand", not as drift.
 
 # Apply/sync repo settings, ruleset, and security features (see check rules for what it covers).
 # If .github/dependabot.yml can't be committed directly because the ruleset already requires
