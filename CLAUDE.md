@@ -139,14 +139,16 @@ poetry run repo-scaffold apply rules --repo OWNER/REPO --apply
 
 # Bot merge gate: `rook` profile = 1 approval (override --approvals N), stale-review
 # dismissal, last-push approval, required check `rook-approved` pinned to the
-# rook-meowy-review App (integration_id 5973496), `check-sop` + `validate-pr` pinned to
+# rook-meowy-review App (integration_id 5973496), `check-sop` + `validate-pr` + every
+# language CI check (`python (lint|type|coverage)`, `go`, `react`; #400) pinned to
 # the github-actions App (integration_id 15368, so a PAT status can't fake them; a
 # missing or different pin is drift), and an EMPTY bypass list
 # (`bypass_actors: []` is sent on every POST/PUT, so an update clears hand-added actors).
 # `require_extra_approval_for_unattributed_changes` is sent explicitly (GitHub defaults it
 # to true). With --approvals 0, last-push and unattributed-change approval are both
 # sent false, so only the pinned `rook-approved` check gates the merge.
-# Without --gate, apply/check rules behave exactly as before.
+# Without --gate, apply/check rules behave exactly as before (the payload is
+# byte-identical; tests/fixtures/no_gate_ruleset_payloads.json pins it).
 poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run   # preview
 poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook             # drift on every gate field
 # Gate ONE non-default branch (pilot) with its own ruleset
@@ -161,7 +163,7 @@ poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base [
 poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove [--apply]
 # Read-only check of that branch's gate ruleset (only GETs; same name/target match and the
 # same payload + drift compare as apply gate). Prints enforcement, target refs, bypass_actors,
-# pinned checks' integration_ids and approval count. Exit 0 clean, 1 drift or no ruleset,
+# pinned checks' integration_ids (language CI checks too) and approval count. Exit 0 clean, 1 drift or no ruleset,
 # 3 could not verify (failed/unreadable read, or bypass_actors not returned).
 # --branch = the default branch checks `default-branch (managed by repo-scaffold)` against
 # the apply rules --gate payload instead (same drift logic, fields and exit codes; language

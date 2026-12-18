@@ -871,7 +871,9 @@ def build_parser() -> argparse.ArgumentParser:
             help=(
                 "Bot merge-gate profile for the default-branch ruleset: required "
                 "approvals, dismiss stale reviews, last-push approval, and app-pinned "
-                "required checks (rook: rook-approved pinned to App 5973496). "
+                "required checks (rook: rook-approved pinned to App 5973496; "
+                "check-sop, validate-pr and language CI checks pinned to GitHub "
+                "Actions App 15368). "
                 "Omit for the default profile."
             ),
         )
