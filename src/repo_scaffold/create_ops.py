@@ -1223,6 +1223,27 @@ def _gate_check_fields(
     return fields
 
 
+_CODE_QUALITY_NOTE = (
+    "code_quality rule absent; apply rules leaves it out when GitHub rejects it "
+    "(repo not eligible), so it is not counted as drift (#401)"
+)
+
+
+def _lacks_code_quality_rule(ruleset: dict[str, object]) -> bool:
+    """True when the live ruleset's rule list has no code_quality rule.
+
+    ``apply rules`` drops code_quality when GitHub rejects it, and no read-only
+    call tells check whether a repo is eligible. A missing rule is therefore a
+    NOTE, not drift. A present but wrong rule is still drift.
+    """
+    rules = ruleset.get("rules")
+    if not isinstance(rules, list):
+        return False
+    return not any(
+        isinstance(rule, dict) and rule.get("type") == "code_quality" for rule in rules
+    )
+
+
 def _check_gate_ruleset(
     *,
     repo_dir: Path,
@@ -1263,6 +1284,7 @@ def _check_gate_ruleset(
 
     is_default = repo_error is None and branch == default_branch
     label = "default-branch ruleset" if is_default else "merge-gate ruleset"
+    langs: list[str] | None = None
     if is_default:
         langs = languages() if callable(languages) else languages
         desired: dict[str, object] = json.loads(
@@ -1328,6 +1350,15 @@ def _check_gate_ruleset(
             str(_rulesets_api_error(str(exc), f"loading ruleset {ruleset_id} failed")),
             ruleset_id,
         )
+
+    if is_default and _lacks_code_quality_rule(actual):
+        # Compare against the payload apply falls back to (#401).
+        desired = json.loads(
+            _default_branch_ruleset_payload(
+                languages=langs or None, include_code_quality=False, gate=gate
+            )
+        )
+        out(f"NOTE  {label}: {_CODE_QUALITY_NOTE}")
 
     out(f"ruleset id: {ruleset_id}")
     for field_label, value in _gate_check_fields(actual, gate):
@@ -2300,9 +2331,10 @@ def _compare_ruleset_against_baseline(
         "required_linear_history",
         "pull_request",
         "code_scanning",
-        "code_quality",
         "copilot_code_review",
     ):
+        # code_quality is not listed: apply drops it where GitHub rejects it,
+        # so its absence is a NOTE printed by the caller (#401).
         if required_rule not in rule_map:
             drifts.append(f"missing rule: {required_rule}")
 
@@ -3027,6 +3059,13 @@ def _check_settings(
     except RuntimeError as exc:
         _record_unknown(ruleset_label, str(exc))
     else:
+        managed = [
+            item
+            for item in detailed_rulesets
+            if _is_managed_ruleset_name(item.get("name"))
+        ]
+        if managed and _lacks_code_quality_rule(managed[0]):
+            out(f"NOTE  {ruleset_label}: {_CODE_QUALITY_NOTE}")
         ruleset_drifts = _compare_ruleset_against_baseline(
             detailed_rulesets,
             default_branch=default_branch,

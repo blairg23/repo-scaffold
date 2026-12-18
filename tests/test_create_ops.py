@@ -385,7 +385,8 @@ def test_compare_ruleset_against_baseline_reports_multiple_drifts() -> None:
     assert "pull_request.required_approving_review_count expected 0 got 2" in drifts
     assert any("pull_request.allowed_merge_methods" in item for item in drifts)
     assert any("code_scanning.code_scanning_tools" in item for item in drifts)
-    assert "missing rule: code_quality" in drifts
+    # A missing code_quality rule is a NOTE, not drift (#401).
+    assert "missing rule: code_quality" not in drifts
     assert "missing rule: required_status_checks" in drifts
     assert (
         "copilot_code_review.review_draft_pull_requests expected True got False"
@@ -1679,6 +1680,47 @@ def test_check_settings_reports_clean_public_repo(
     assert "check repository settings: acme/repo" in lines
     assert "PASS  managed default-branch ruleset" in lines
     assert "PASS  dependabot version updates" in lines
+
+
+def test_check_settings_missing_code_quality_is_note_not_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # apply rules drops code_quality where GitHub rejects it (#401).
+    lines: list[str] = []
+    ruleset = json.loads(
+        create_ops._default_branch_ruleset_payload(include_code_quality=False)
+    )
+    ruleset["id"] = 123
+    monkeypatch.setattr(
+        create_ops,
+        "_get_repo_info",
+        lambda **_: {
+            **json.loads(create_ops._repo_patch_payload()),
+            "default_branch": "main",
+            "visibility": "public",
+            "security_and_analysis": {
+                "secret_scanning": {"status": "enabled"},
+                "secret_scanning_push_protection": {"status": "enabled"},
+            },
+        },
+    )
+    monkeypatch.setattr(create_ops, "_list_repo_rulesets", lambda **_: [ruleset])
+    monkeypatch.setattr(
+        create_ops, "_legacy_branch_protection_exists", lambda **_: False
+    )
+    monkeypatch.setattr(
+        create_ops, "_optional_endpoint_feature_enabled", lambda **_: (True, "enabled")
+    )
+    summary = create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"), env={}, repo="acme/repo", out=lines.append
+    )
+    assert summary.failed == 0
+    assert summary.drifts == ()
+    assert (
+        f"NOTE  managed default-branch ruleset: {create_ops._CODE_QUALITY_NOTE}"
+        in lines
+    )
+    assert "PASS  managed default-branch ruleset" in lines
 
 
 def test_check_settings_fetches_ruleset_details_and_accepts_expanded_default_branch(
