@@ -431,6 +431,18 @@ poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages
 # `SKIP  code_quality: disabled by .repo-scaffold.yml` (or `by --no-code-quality`); apply rules
 # sends the ruleset without code_quality directly. A wrong code_quality rule is always drift (#403).
 # --gate = --profile.
+# A repo's OWN gate checks (#381): a `gate:` section in its .repo-scaffold.yml (read only
+# from a clone whose remote is exactly OWNER/REPO, like code_quality) replaces check-sop,
+# validate-pr and the language CI checks with the repo's list, each pinned to GitHub
+# Actions (15368) or to `name@<integration_id>`. rook-approved@5973496 always stays and
+# may not be listed. `code_scanning: false` drops the CodeQL rule and skips code scanning
+# default setup (SKIP line). Needs --gate: without it, apply/check rules refuse (exit 1).
+# Empty list, duplicate or non-numeric pin = error, never a silent fallback.
+#   gate:
+#     required_checks:
+#       - scripts
+#       - linked-ticket@15368
+#     code_scanning: false
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]

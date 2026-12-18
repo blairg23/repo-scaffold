@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
@@ -109,6 +109,13 @@ class GateProfile:
     # App every language CI required check (python (lint), go, ...) is pinned
     # to under this gate, or None to leave them unpinned (#400).
     language_checks_integration_id: int | None = None
+    # False = app_checks is the full list of required checks: the built-in
+    # check-sop/validate-pr and language CI contexts are not added. Set by
+    # with_repo_gate_settings() from the repo's own .repo-scaffold.yml (#381).
+    default_checks: bool = True
+    # False = the repo runs no CodeQL, so the code_scanning rule is left out
+    # (and code scanning default setup is not enabled) (#381).
+    code_scanning: bool = True
 
 
 GATE_PROFILES: dict[str, GateProfile] = {
@@ -168,6 +175,55 @@ def resolve_gate_profile(
             language_checks_integration_id=profile.language_checks_integration_id,
         )
     return profile
+
+
+def with_repo_gate_settings(
+    gate: GateProfile,
+    *,
+    required_checks: tuple[tuple[str, int | None], ...] = (),
+    code_scanning: bool = True,
+) -> GateProfile:
+    """``gate`` with a repo's own required checks and code_scanning opt-out.
+
+    ``required_checks`` (from .repo-scaffold.yml ``gate.required_checks``)
+    replaces the built-in Actions-pinned SOP checks and the language CI
+    contexts; each is pinned to its own integration_id, or to GitHub Actions
+    (15368) when none is given. The profile's reviewer App checks
+    (rook-approved) always stay: a repo config cannot drop or re-pin them.
+    Empty ``required_checks`` keeps the built-in checks (#381).
+    """
+    reviewer_checks = tuple(
+        (context, integration_id)
+        for context, integration_id in gate.app_checks
+        if integration_id != GITHUB_ACTIONS_APP_INTEGRATION_ID
+    )
+    reviewer_contexts = {context for context, _ in reviewer_checks}
+    if not required_checks:
+        return replace(gate, code_scanning=code_scanning)
+    repo_checks: list[tuple[str, int]] = []
+    for context, integration_id in required_checks:
+        if context in reviewer_contexts:
+            raise RuntimeError(
+                f"{context!r} is the {gate.name!r} gate's own check and is always "
+                "required; remove it from gate.required_checks."
+            )
+        repo_checks.append(
+            (
+                context,
+                (
+                    integration_id
+                    if integration_id is not None
+                    else GITHUB_ACTIONS_APP_INTEGRATION_ID
+                ),
+            )
+        )
+    return replace(
+        gate,
+        app_checks=tuple(repo_checks) + reviewer_checks,
+        extra_contexts=(),
+        default_checks=False,
+        code_scanning=code_scanning,
+    )
 
 
 _API_VERSION = "2026-03-10"
@@ -304,6 +360,25 @@ def _required_status_check_entries(
     return entries
 
 
+def _default_required_contexts(
+    languages: list[str] | None, gate: GateProfile | None
+) -> list[str]:
+    """Built-in required contexts: SOP checks plus language CI contexts.
+
+    Empty under a gate that carries a repo's own check list (#381): then the
+    gate's app_checks are the whole list.
+    """
+    if gate is not None and not gate.default_checks:
+        return []
+    contexts = list(_ALWAYS_REQUIRED_CONTEXTS)
+    if languages:
+        for lang in dict.fromkeys(languages):
+            for ctx in _LANGUAGE_CI_CONTEXT.get(lang, []):
+                if ctx not in contexts:
+                    contexts.append(ctx)
+    return contexts
+
+
 def _default_branch_ruleset_payload(
     languages: list[str] | None = None,
     *,
@@ -319,19 +394,22 @@ def _default_branch_ruleset_payload(
             "type": "pull_request",
             "parameters": _pull_request_rule_parameters(gate),
         },
-        {
-            "type": "code_scanning",
-            "parameters": {
-                "code_scanning_tools": [
-                    {
-                        "tool": "CodeQL",
-                        "alerts_threshold": "errors_and_warnings",
-                        "security_alerts_threshold": "high_or_higher",
-                    }
-                ]
-            },
-        },
     ]
+    if gate is None or gate.code_scanning:
+        rules.append(
+            {
+                "type": "code_scanning",
+                "parameters": {
+                    "code_scanning_tools": [
+                        {
+                            "tool": "CodeQL",
+                            "alerts_threshold": "errors_and_warnings",
+                            "security_alerts_threshold": "high_or_higher",
+                        }
+                    ]
+                },
+            }
+        )
     if include_code_quality:
         rules.append(
             {
@@ -356,12 +434,7 @@ def _default_branch_ruleset_payload(
         }
     )
 
-    contexts = list(_ALWAYS_REQUIRED_CONTEXTS)
-    if languages:
-        for lang in dict.fromkeys(languages):
-            for ctx in _LANGUAGE_CI_CONTEXT.get(lang, []):
-                if ctx not in contexts:
-                    contexts.append(ctx)
+    contexts = _default_required_contexts(languages, gate)
     rules.append(
         {
             "type": "required_status_checks",
@@ -629,6 +702,12 @@ _CODE_QUALITY_REJECTED_WARNING = (
     "Warning: code_quality rule not supported on this repo; applying ruleset "
     f"without it. Add '{CODE_QUALITY_KEY}: false' to {CONFIG_FILENAME} so check "
     "does not report the missing rule as drift (#403)."
+)
+
+
+_CODE_SCANNING_SKIP_LINE = (
+    f"SKIP  code_scanning: disabled by {CONFIG_FILENAME} "
+    "(no CodeQL rule, default setup not enabled)"
 )
 
 
@@ -2458,7 +2537,7 @@ def _compare_ruleset_against_baseline(
         "non_fast_forward",
         "required_linear_history",
         "pull_request",
-        "code_scanning",
+        *(("code_scanning",) if gate is None or gate.code_scanning else ()),
         "copilot_code_review",
     ):
         # code_quality is checked on every managed ruleset by
@@ -2525,12 +2604,7 @@ def _compare_ruleset_against_baseline(
                         f"copilot_code_review.{key} expected {expected!r} got {actual!r}"
                     )
 
-    expected_contexts = list(_ALWAYS_REQUIRED_CONTEXTS)
-    if languages:
-        for lang in dict.fromkeys(languages):
-            for ctx in _LANGUAGE_CI_CONTEXT.get(lang, []):
-                if ctx not in expected_contexts:
-                    expected_contexts.append(ctx)
+    expected_contexts = _default_required_contexts(languages, gate)
 
     status_checks_rule = rule_map.get("required_status_checks")
     if not isinstance(status_checks_rule, dict):
@@ -2994,7 +3068,9 @@ def _apply_settings(
             )
         else:
             pins = ", ".join(f"{c} pinned to app {i}" for c, i in gate.app_checks)
-            if gate.language_checks_integration_id is not None:
+            if not gate.default_checks:
+                pins += f"{', ' if pins else ''}required checks from {CONFIG_FILENAME}"
+            elif gate.language_checks_integration_id is not None:
                 pins += (
                     f"{', ' if pins else ''}language CI checks pinned to app "
                     f"{gate.language_checks_integration_id}"
@@ -3020,7 +3096,10 @@ def _apply_settings(
         out("[dry-run] enable secret scanning push protection")
         for feature_name, _ in _BEST_EFFORT_SECURITY_FEATURES:
             out(f"[dry-run] enable {feature_name.lower()}")
-        out("[dry-run] enable code scanning default setup")
+        if gate is not None and not gate.code_scanning:
+            out(f"[dry-run] {_CODE_SCANNING_SKIP_LINE}")
+        else:
+            out("[dry-run] enable code scanning default setup")
         out("[dry-run] enable private vulnerability reporting when supported")
         return
 
@@ -3100,14 +3179,17 @@ def _apply_settings(
             warn=warn,
         )
 
-    _enable_code_scanning_default_setup(
-        repo_dir=repo_dir,
-        env=env,
-        repo=repo,
-        out=out,
-        warn=warn,
-        languages=languages,
-    )
+    if gate is not None and not gate.code_scanning:
+        out(_CODE_SCANNING_SKIP_LINE)
+    else:
+        _enable_code_scanning_default_setup(
+            repo_dir=repo_dir,
+            env=env,
+            repo=repo,
+            out=out,
+            warn=warn,
+            languages=languages,
+        )
 
     if visibility == "public":
         _enable_optional_endpoint_feature(
