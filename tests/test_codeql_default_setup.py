@@ -375,7 +375,9 @@ def test_workflow_read_oddities_warn_and_continue(
     routes: dict[str, object],
     expected_warning: str,
 ) -> None:
-    routes = {**routes, _DEFAULT_SETUP: _configured(["python"])}
+    # Each case either lists a workflow file or can't read the listing, so
+    # actions counts as detected; the configured superset still skips.
+    routes = {**routes, _DEFAULT_SETUP: _configured(["actions", "python"])}
     api, out, warn = _run(monkeypatch, routes, ["python"])
     assert api.patches == []
     assert out[0].startswith("SKIP  code scanning default setup: already configured")
@@ -407,3 +409,114 @@ def test_configured_without_suite_or_languages(
     ]
     api, _, _ = _run(monkeypatch, routes, ["python"])
     assert api.patches == [{"state": "configured", "languages": ["python"]}]
+
+
+# --- actions language (Rook 12-18) ------------------------------------------
+
+_CI_ONLY_WORKFLOWS = {
+    _WORKFLOWS: _cp(
+        0,
+        json.dumps(
+            [{"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"}]
+        ),
+    ),
+    f"{_WORKFLOWS}/ci.yml": _cp(0, _file(_PLAIN_WORKFLOW)),
+}
+
+
+def test_new_repo_with_workflows_includes_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        **_CI_ONLY_WORKFLOWS,
+        _DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"})),
+    }
+    api, out, warn = _run(monkeypatch, routes, ["python"])
+    assert api.patches == [
+        {
+            "state": "configured",
+            "languages": ["actions", "python"],
+            "query_suite": "extended",
+        }
+    ]
+    assert out == ["Enabled code scanning default setup."]
+    assert warn == []
+
+
+def test_new_repo_with_workflows_and_no_known_language_gets_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        **_CI_ONLY_WORKFLOWS,
+        _DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"})),
+    }
+    api, _, _ = _run(monkeypatch, routes, None)
+    assert api.patches == [
+        {"state": "configured", "languages": ["actions"], "query_suite": "extended"}
+    ]
+
+
+def test_no_workflows_dir_means_no_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    routes = {_DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"}))}
+    api, _, _ = _run(monkeypatch, routes, ["python"])
+    assert api.patches == [
+        {"state": "configured", "languages": ["python"], "query_suite": "extended"}
+    ]
+
+
+def test_repo_scaffold_shape_with_workflows_still_skips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """repo-scaffold today: [actions, python], default suite, has workflows."""
+    routes = {**_CI_ONLY_WORKFLOWS, _DEFAULT_SETUP: _configured(["actions", "python"])}
+    api, out, warn = _run(monkeypatch, routes, ["python"])
+    assert api.patches == []
+    assert out == [
+        "SKIP  code scanning default setup: already configured "
+        "(languages actions, python, suite default)"
+    ]
+    assert warn == []
+    _, lines = _dry_run(monkeypatch, routes, ["python"])
+    assert lines == [
+        "[dry-run] SKIP  code scanning default setup: already configured "
+        "(languages actions, python, suite default)"
+    ]
+
+
+def test_configured_without_actions_adds_it_and_keeps_suite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {**_CI_ONLY_WORKFLOWS, _DEFAULT_SETUP: _configured(["python"])}
+    api, _, _ = _run(monkeypatch, routes, ["python"])
+    assert api.patches == [
+        {
+            "state": "configured",
+            "languages": ["actions", "python"],
+            "query_suite": "default",
+        }
+    ]
+
+
+def test_workflow_listing_failure_still_includes_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        _WORKFLOWS: _cp(500, stderr='{"message":"Server Error"}'),
+        _DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"})),
+    }
+    api, _, _ = _run(monkeypatch, routes, ["go"])
+    assert api.patches == [
+        {
+            "state": "configured",
+            "languages": ["actions", "go"],
+            "query_suite": "extended",
+        }
+    ]
+
+
+def test_no_workflows_and_no_languages_keeps_bare_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {_DEFAULT_SETUP: _cp(0, json.dumps({"state": "not-configured"}))}
+    api, _, _ = _run(monkeypatch, routes, None)
+    assert api.patches == [{"state": "configured"}]

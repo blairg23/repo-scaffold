@@ -30,7 +30,8 @@ def _stub_project_access_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep unit tests offline: planning CodeQL default setup (#406) reads the
-    live default-setup state and workflows. Return the standard payload with
+    live default-setup state and workflows. Return the standard payload (a
+    scaffolded repo always has workflows, so actions is included) with
     no API calls; tests/test_codeql_default_setup.py restores the real one."""
 
     def _standard(
@@ -38,7 +39,7 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     ) -> create_ops.CodeScanningDefaultSetupPlan:
         return create_ops.CodeScanningDefaultSetupPlan(
             payload=create_ops._standard_default_setup_payload(
-                create_ops._detected_codeql_languages(languages)
+                create_ops._detected_codeql_languages(languages, has_workflows=True)
             )
         )
 

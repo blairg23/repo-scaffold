@@ -902,15 +902,22 @@ def test_enable_code_scanning_default_setup_includes_mapped_languages(
     payload = json.loads(payloads[0])
     assert payload["state"] == "configured"
     assert payload["query_suite"] == "extended"
-    assert sorted(payload["languages"]) == ["go", "javascript-typescript", "python"]
+    # The conftest plan stub models a scaffolded repo (it has workflows), so
+    # CodeQL's actions language rides along (Rook, #406).
+    assert sorted(payload["languages"]) == [
+        "actions",
+        "go",
+        "javascript-typescript",
+        "python",
+    ]
 
 
 def test_enable_code_scanning_default_setup_no_languages_matches_old_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No known languages -> unchanged from the pre-existing behavior, since
-    GitHub's own auto-detection is the only sensible fallback when we don't
-    know the repo's language stack."""
+    """No known stack languages -> only actions (the stub repo has workflows),
+    extended suite. A repo with no workflows and no known languages still
+    gets the bare payload; see test_codeql_default_setup.py."""
     payloads: list[str | None] = []
 
     monkeypatch.setattr(
@@ -934,7 +941,11 @@ def test_enable_code_scanning_default_setup_no_languages_matches_old_payload(
     )
 
     assert payloads[0] is not None
-    assert json.loads(payloads[0]) == {"state": "configured"}
+    assert json.loads(payloads[0]) == {
+        "state": "configured",
+        "languages": ["actions"],
+        "query_suite": "extended",
+    }
 
 
 def test_sync_ruleset_covers_update_create_missing_id_and_api_failure(

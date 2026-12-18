@@ -2308,14 +2308,21 @@ class CodeScanningDefaultSetupPlan:
     warnings: tuple[str, ...] = ()
 
 
-def _detected_codeql_languages(languages: list[str] | None) -> list[str]:
-    return sorted(
-        {
-            _LANG_CODEQL_MAP[lang]
-            for lang in (languages or [])
-            if lang in _LANG_CODEQL_MAP
-        }
-    )
+# CodeQL's `actions` language scans the workflows themselves (workflow
+# injection, unsafe pull_request_target use). Added whenever the repo has a
+# workflow file (Rook, 2026-12-18, #406).
+_CODEQL_ACTIONS_LANGUAGE = "actions"
+
+
+def _detected_codeql_languages(
+    languages: list[str] | None, *, has_workflows: bool = False
+) -> list[str]:
+    detected = {
+        _LANG_CODEQL_MAP[lang] for lang in (languages or []) if lang in _LANG_CODEQL_MAP
+    }
+    if has_workflows:
+        detected.add(_CODEQL_ACTIONS_LANGUAGE)
+    return sorted(detected)
 
 
 def _standard_default_setup_payload(
@@ -2339,13 +2346,23 @@ def _workflow_uses_codeql_analyze(text: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _WorkflowScan:
+    """Result of reading ``.github/workflows`` on the default branch."""
+
+    codeql_workflows: list[str]
+    has_workflows: bool
+    error: str | None = None
+
+
 def _find_codeql_workflows(
     *, repo_dir: Path, env: dict[str, str], repo: str
-) -> tuple[list[str], str | None]:
-    """Return (workflow paths using CodeQL analyze, read error or None).
+) -> _WorkflowScan:
+    """Scan the default branch's workflows through the contents API.
 
-    Reads the default branch through the contents API. A missing
-    ``.github/workflows`` directory (404) means no workflows.
+    A missing ``.github/workflows`` directory (404) means no workflows. When
+    the listing cannot be read, ``has_workflows`` is assumed True: every
+    rs-scaffolded repo ships workflows, so the ``actions`` scan stays on.
     """
     cp = _api(
         repo_dir=repo_dir,
@@ -2354,23 +2371,31 @@ def _find_codeql_workflows(
         endpoint=f"/repos/{repo}/contents/{_WORKFLOWS_DIR}",
     )
     if cp.returncode == 404:
-        return [], None
+        return _WorkflowScan([], has_workflows=False)
     if cp.returncode != 0:
-        return [], _read_failure_reason(cp, fallback="workflow listing failed")
+        return _WorkflowScan(
+            [],
+            has_workflows=True,
+            error=_read_failure_reason(cp, fallback="workflow listing failed"),
+        )
     try:
         entries = json.loads(cp.stdout)
     except json.JSONDecodeError:
-        return [], "unexpected workflow listing response"
+        entries = None
     if not isinstance(entries, list):
-        return [], "unexpected workflow listing response"
+        return _WorkflowScan(
+            [], has_workflows=True, error="unexpected workflow listing response"
+        )
 
     found: list[str] = []
+    has_workflows = False
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("type") != "file":
             continue
         name = str(entry.get("name") or "")
         if not name.endswith((".yml", ".yaml")):
             continue
+        has_workflows = True
         path = str(entry.get("path") or f"{_WORKFLOWS_DIR}/{name}")
         file_cp = _api(
             repo_dir=repo_dir,
@@ -2379,18 +2404,25 @@ def _find_codeql_workflows(
             endpoint=f"/repos/{repo}/contents/{quote(path)}",
         )
         if file_cp.returncode != 0:
-            return found, f"{path}: " + _read_failure_reason(
-                file_cp, fallback="workflow read failed"
+            return _WorkflowScan(
+                found,
+                has_workflows=True,
+                error=f"{path}: "
+                + _read_failure_reason(file_cp, fallback="workflow read failed"),
             )
         try:
             meta = json.loads(file_cp.stdout)
             raw = meta.get("content", "") if isinstance(meta, dict) else ""
             text = base64.b64decode(str(raw)).decode("utf-8", errors="replace")
         except (json.JSONDecodeError, ValueError):
-            return found, f"{path}: unexpected workflow content response"
+            return _WorkflowScan(
+                found,
+                has_workflows=True,
+                error=f"{path}: unexpected workflow content response",
+            )
         if _workflow_uses_codeql_analyze(text):
             found.append(path)
-    return found, None
+    return _WorkflowScan(found, has_workflows=has_workflows)
 
 
 def _plan_code_scanning_default_setup(
@@ -2403,18 +2435,18 @@ def _plan_code_scanning_default_setup(
     """Decide the default-setup PATCH without shrinking what is there (#406).
 
     - A repo with its own CodeQL workflow (advanced setup) is skipped.
+    - ``actions`` joins the detected languages when the repo has a
+      ``.github/workflows/*.yml``/``*.yaml`` (or the listing can't be read).
     - An already-configured setup keeps every language it has and its
       query suite; detected languages are added. Nothing new means skip.
     - Not configured: the standard payload.
     - A failed read warns and falls back to the standard payload.
     """
-    detected = _detected_codeql_languages(languages)
-    standard = _standard_default_setup_payload(detected)
     warnings: list[str] = []
-
-    workflows, workflow_error = _find_codeql_workflows(
-        repo_dir=repo_dir, env=env, repo=repo
-    )
+    scan = _find_codeql_workflows(repo_dir=repo_dir, env=env, repo=repo)
+    workflows, workflow_error = scan.codeql_workflows, scan.error
+    detected = _detected_codeql_languages(languages, has_workflows=scan.has_workflows)
+    standard = _standard_default_setup_payload(detected)
     if workflows:
         return CodeScanningDefaultSetupPlan(
             payload=None,
