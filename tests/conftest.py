@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 import repo_scaffold.backlog_ops as backlog_ops
+import repo_scaffold.create_ops as create_ops
 from repo_scaffold.project_access import ProjectAccessResult
 
 
@@ -24,3 +25,21 @@ def _stub_project_access_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(backlog_ops, "check_project_access", _ok)
+
+
+@pytest.fixture(autouse=True)
+def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests offline: planning CodeQL default setup (#406) reads the
+    live default-setup state and workflows. Return the standard payload with
+    no API calls; tests/test_codeql_default_setup.py restores the real one."""
+
+    def _standard(
+        *, languages: list[str] | None = None, **_: object
+    ) -> create_ops.CodeScanningDefaultSetupPlan:
+        return create_ops.CodeScanningDefaultSetupPlan(
+            payload=create_ops._standard_default_setup_payload(
+                create_ops._detected_codeql_languages(languages)
+            )
+        )
+
+    monkeypatch.setattr(create_ops, "_plan_code_scanning_default_setup", _standard)
