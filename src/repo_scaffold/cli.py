@@ -16,6 +16,7 @@ from .backlog_ops import (
     IssueDetail,
     apply_backlog,
     fetch_issue,
+    preflight_project_access,
     resolve_authenticated_login,
     resolve_project_target_for_auth_check,
 )
@@ -2404,6 +2405,14 @@ def main(argv: list[str] | None = None) -> int:
         if ns.auth_check:
             try:
                 login = resolve_authenticated_login(repo_dir)
+                project_access = None
+                if effective_project_number is not None or effective_project_title:
+                    project_access = preflight_project_access(
+                        repo_dir=repo_dir,
+                        repo=target_repo,
+                        project_owner=ns.project_owner,
+                        project_number=effective_project_number,
+                    )
                 project_target = resolve_project_target_for_auth_check(
                     repo_dir=repo_dir,
                     repo=target_repo,
@@ -2415,6 +2424,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(str(exc), file=sys.stderr)
                 return 1
             print(f"GitHub auth OK: {login}")
+            if project_access is not None:
+                print(f"GitHub Projects permission OK: {project_access.message}")
             if project_target is not None:
                 print(f"GitHub project access OK: {project_target}")
             return 0
