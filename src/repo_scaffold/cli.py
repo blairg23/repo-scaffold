@@ -253,10 +253,17 @@ def _token_for_target_repo(target_repo: str) -> str | None:
         return token
     keys = owner_token_keys(owner)
     var = keys[1] if keys else "GITHUB_TOKEN_<OWNER>"
+    # Echo only the subcommand words, never flag values (a --body may hold
+    # private text, and stderr ends up in logs).
+    words = []
+    for arg in _CURRENT_ARGV:
+        if arg.startswith("-"):
+            break
+        words.append(arg)
     print(
         f"error: no GitHub token for owner {owner or target_repo}. "
         f"Set {var} (or GH_TOKEN) in the environment, then rerun:\n"
-        f'  GH_TOKEN="${var}" rs {shlex.join(_CURRENT_ARGV)}',
+        f'  GH_TOKEN="${var}" rs {shlex.join(words)} ...',
         file=sys.stderr,
     )
     return None

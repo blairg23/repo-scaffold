@@ -111,7 +111,7 @@ def test_issue_comment_uses_owner_token(
             "--issue-number",
             "33",
             "--body",
-            "hi",
+            "PRIVATE-BODY-TEXT",
         ]
     )
     assert rc == 0
@@ -142,5 +142,6 @@ def test_missing_owner_token_stops_with_fix(
     assert called == []
     err = capsys.readouterr().err
     assert "no GitHub token for owner enkithoth" in err
-    assert 'GH_TOKEN="$GITHUB_TOKEN_ENKITHOTH" rs' in err
+    assert 'GH_TOKEN="$GITHUB_TOKEN_ENKITHOTH" rs issue comment ...' in err
+    assert "PRIVATE-BODY-TEXT" not in err
     assert "bg" not in err

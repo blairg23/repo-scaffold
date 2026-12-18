@@ -28,6 +28,20 @@ cp .env.example .env
 # Edit .env and set GH_TOKEN=<your-token>
 ```
 
+### Owner-specific tokens (several GitHub owners)
+
+A fine-grained PAT only covers one resource owner. When you work across several owners, give each one its own token, named after the owner: upper-case it and turn every character outside `A-Z0-9` into `_`.
+
+- `GH_TOKEN_<OWNER>` or `GITHUB_TOKEN_<OWNER>`, e.g. `GITHUB_TOKEN_ENKITHOTH` for `enkithoth/*` and `GITHUB_TOKEN_BLAIRG23` for `blairg23/*`.
+
+The `issue`, `pr`, `branch` and `label` commands pick the token from the owner in `--repo owner/name`, in this order:
+
+1. `GH_TOKEN` set by the caller in the real environment (for example `GH_TOKEN=... rs pr view ...`). A `GH_TOKEN` loaded from a `.env` file does **not** count here.
+2. The owner's token, `GH_TOKEN_<OWNER>`, then `GITHUB_TOKEN_<OWNER>`, from the environment.
+3. Everything else: `GH_TOKEN` from `.env`, the owner token from `.env`, then `GITHUB_TOKEN` / `github_token`.
+
+So an owner token in your shell beats a generic `GH_TOKEN` in `.env`. This is deliberate: the `.env` token is usually scoped to a different owner and would get a 401/403. If nothing resolves, rs names the variable to set (e.g. `GITHUB_TOKEN_ENKITHOTH`) and exits without calling GitHub. Token values are never printed.
+
 ### A token is the only credential
 
 Every GitHub operation authenticates with `GH_TOKEN`/`GITHUB_TOKEN` against the REST and
