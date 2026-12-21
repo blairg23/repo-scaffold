@@ -269,6 +269,7 @@ poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
 poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
@@ -290,6 +291,14 @@ Bypass only with `--skip-template-check --reason "why"` (aliases `--skip-body-ch
 `--no-validate`); the reason is required and is appended to the body.
 
 > Never call `pr merge` -- only CODEOWNERS may merge. See CLAUDE.md.
+
+**Approval gate (#417).** `pr verify-approval` is the read-only check that gates (`pr merge`,
+agents' `install-reviewed.sh`) use. It trusts only a `rook-approved` **check run** from App
+5973496 at the exact head SHA, never a comment or a commit status. It reads every page,
+and the newest run by `completed_at` wins, so Rook revokes a pass with a newer failure run.
+An incomplete run refuses. Pass `--sha` to pin the SHA you reviewed or will install; any other
+head refuses with `head moved`. `pr merge` runs the same check first (`merge refused: ...` on
+failure) and sends `sha=<verified head>` so GitHub rejects the merge (409) if the head moves.
 
 ### Docker containers
 
@@ -468,6 +477,12 @@ poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages
 #       - scripts
 #       - linked-ticket@15368
 #     code_scanning: false
+# gate.approval_app_ids (#417) may only NARROW the Apps trusted for rook-approved by
+# `pr verify-approval` / `pr merge`. The built-in set is {5973496}; any other id (e.g. 15368)
+# is a `config error` refusal, because this file lives in the checkout being gated.
+#   gate:
+#     approval_app_ids:
+#       - 5973496
 
 # Check issue/PR templates for drift against repo-scaffold's current templates
 poetry run repo-scaffold check templates --repo OWNER/REPO [--repos a,b | --all]
