@@ -311,7 +311,7 @@ def test_apply_backlog_preflight_denied_creates_nothing(
         encoding="utf-8",
     )
     monkeypatch.setenv("GH_TOKEN", "github_pat_test")
-    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d: "github_pat_test")
+    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d, *_a, **_k: "github_pat_test")
     monkeypatch.setattr(backlog_ops, "check_project_access", lambda *a, **k: _DENIED)
     calls: list[list[str]] = []
 
@@ -372,7 +372,7 @@ def test_cli_auth_check_reports_preflight_failure(
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     monkeypatch.setenv("GH_TOKEN", "github_pat_test")
-    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d: "github_pat_test")
+    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d, *_a, **_k: "github_pat_test")
     monkeypatch.setattr(
         "repo_scaffold.cli.resolve_authenticated_login", lambda _: "blairg23"
     )
@@ -409,7 +409,7 @@ def test_cli_auth_check_prints_permission_ok(
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     monkeypatch.setenv("GH_TOKEN", "ghp_test")
-    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d: "ghp_test")
+    monkeypatch.setattr(backlog_ops, "token_from_repo", lambda _d, *_a, **_k: "ghp_test")
     monkeypatch.setattr(
         "repo_scaffold.cli.resolve_authenticated_login", lambda _: "octocat"
     )
