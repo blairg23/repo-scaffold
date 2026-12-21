@@ -1941,12 +1941,17 @@ def pr_merge(
     pr_number: int,
     token: str,
     method: str = "squash",
+    sha: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """PUT /pulls/N/merge. With `sha`, GitHub refuses (409) if the head moved."""
+    body: dict[str, str] = {"merge_method": method}
+    if sha:
+        body["sha"] = sha
     return rest(
         "PUT",
         f"/repos/{repo}/pulls/{pr_number}/merge",
         token,
-        {"merge_method": method},
+        body,
     )
 
 
