@@ -444,3 +444,14 @@ poetry run tox -e precommit               # full gate (format + lint + type + co
 ## Pre-commit
 Runs `tox -e precommit` on every commit. Must pass before commit lands.
 Format with `poetry run black src tests` if it fails on formatting.
+
+### Pre-commit and .gitignore in generated scaffolds (#422)
+- `_render_pre_commit_config` (app) and `_render_infra_pre_commit_config` (infra) pin
+  `pre-commit/pre-commit-hooks` to `PRE_COMMIT_HOOKS_REV` (`v6.0.0`) and add
+  `check-added-large-files` with `--maxkb={LARGE_FILE_MAX_KB}` (500). Bump the rev only
+  to a real released tag, and check that every hook ID still exists at that tag.
+- `_render_gitignore` (shared by both kinds) adds `DATA_FOLDER_GITIGNORE`:
+  root-anchored `/logs/`, `/data/`, `/exports/`, `/recipes/`. Keep it root-anchored so
+  package data in nested folders stays tracked. Never add a pattern that matches a file
+  the scaffold writes (a test asserts this with `git check-ignore`).
+- Opt-out text lives in `_large_files_readme_lines()`, used by both generated READMEs.

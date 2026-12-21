@@ -512,6 +512,19 @@ def _render_dependabot_yaml(languages: Iterable[str]) -> str:
     return "version: 2\nupdates:\n" + "".join(entries)
 
 
+# Pinned pre-commit/pre-commit-hooks release for scaffolded repos. v6.0.0 is
+# the latest release tag on GitHub (checked 2026-12-21, #422); every hook ID
+# the templates use exists at that tag.
+PRE_COMMIT_HOOKS_REV = "v6.0.0"
+
+# Default cap for check-added-large-files in scaffolded repos (#422).
+LARGE_FILE_MAX_KB = 500
+
+# Root-level data folders scaffolded repos never commit (#422). Root-anchored
+# on purpose: nested folders such as src/<pkg>/data/ (package data) stay tracked.
+DATA_FOLDER_GITIGNORE = ("/logs/", "/data/", "/exports/", "/recipes/")
+
+
 def _render_gitignore(languages: Iterable[str]) -> str:
     selected = set(languages)
     lines = [
@@ -540,6 +553,10 @@ def _render_gitignore(languages: Iterable[str]) -> str:
         "",
         "# Logs",
         "*.log",
+        "",
+        "# Data folders (root only; nested src/<pkg>/data/ is still tracked).",
+        "# To commit one: delete its line, or change /data/ to /data/* and add !/data/keep.csv.",
+        *DATA_FOLDER_GITIGNORE,
         "",
         "# Pre-commit",
         ".pre-commit-cache/",
@@ -727,6 +744,28 @@ def _repo_readme_first_time_setup_lines() -> list[str]:
     ]
 
 
+def _large_files_readme_lines() -> list[str]:
+    """README lines on the large-file cap and data-folder ignores (#422)."""
+    folders = ", ".join(f"`{f}`" for f in DATA_FOLDER_GITIGNORE)
+    return [
+        "### Large files and data folders",
+        "",
+        f"`check-added-large-files` blocks any newly added file over {LARGE_FILE_MAX_KB} KB.",
+        "Keep big data, exports and media out of git (use `local/`, object storage or a release asset).",
+        "",
+        f"- Raise or lower the cap: edit `--maxkb={LARGE_FILE_MAX_KB}` in `.pre-commit-config.yaml`.",
+        "- Commit one big file on purpose: `SKIP=check-added-large-files git commit ...`, and say why in the PR.",
+        "- Turn the cap off: delete the `check-added-large-files` hook from `.pre-commit-config.yaml`.",
+        "",
+        f"`.gitignore` ignores these root folders: {folders}, plus `*.log` anywhere.",
+        "Nested folders (for example `src/<pkg>/data/`) are still tracked.",
+        "To commit something in one of them, delete its line in `.gitignore`, or keep the rest",
+        "ignored by changing `/data/` to `/data/*` and adding a negation such as `!/data/schema.json`",
+        "(git cannot re-include a file while its parent folder itself is ignored).",
+        "",
+    ]
+
+
 def _render_repo_readme(config: ScaffoldConfig) -> str:
     badge_owner = config.owner or "OWNER"
     coverage_badge = (
@@ -812,6 +851,7 @@ def _render_repo_readme(config: ScaffoldConfig) -> str:
             "If formatters or fixers change tracked files, the hook exits non-zero so you can re-stage and rerun the commit intentionally.",
             "The fast pre-commit gate also enforces the Python coverage threshold when Python is enabled.",
             "",
+            *_large_files_readme_lines(),
         ]
     )
 
@@ -1536,8 +1576,10 @@ def _render_pre_commit_config(languages: Iterable[str]) -> str:
     lines = [
         "repos:",
         "  - repo: https://github.com/pre-commit/pre-commit-hooks",
-        "    rev: v4.6.0",
+        f"    rev: {PRE_COMMIT_HOOKS_REV}",
         "    hooks:",
+        "      - id: check-added-large-files",
+        f'        args: ["--maxkb={LARGE_FILE_MAX_KB}"]',
         "      - id: check-merge-conflict",
         "      - id: check-yaml",
         "      - id: check-toml",
@@ -2088,10 +2130,12 @@ jobs:
 
 
 def _render_infra_pre_commit_config() -> str:
-    return """repos:
+    return f"""repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0
+    rev: {PRE_COMMIT_HOOKS_REV}
     hooks:
+      - id: check-added-large-files
+        args: ["--maxkb={LARGE_FILE_MAX_KB}"]
       - id: check-merge-conflict
       - id: check-yaml
       - id: end-of-file-fixer
@@ -2338,6 +2382,7 @@ Infrastructure and configuration repo. No application code.
   and `scripts/check_sops_encrypted.py` (blocks plaintext in `secrets/`).
 - CI runs the same secret scan over full history and the same encryption check.
 
+{chr(10).join(_large_files_readme_lines()).replace("### Large files", "## Large files")}
 ## Setup
 
 1. Install [sops](https://github.com/getsops/sops) and [age](https://github.com/FiloSottile/age).

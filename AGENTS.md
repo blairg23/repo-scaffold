@@ -383,6 +383,11 @@ poetry run repo-scaffold init --name NAME --languages go,gin,python,react --owne
 # Init an infra/config repo (no language stack; SOPS + age secrets, gitleaks, plaintext check)
 poetry run repo-scaffold init --kind infra --name NAME --owner OWNER --out /path --yes
 
+# Every init (app and infra) writes .pre-commit-config.yaml with check-added-large-files
+# capped at 500 KB (--maxkb=500, pre-commit-hooks v6.0.0) and a .gitignore that ignores
+# root /logs/, /data/, /exports/, /recipes/ and *.log. Opt-out/override steps live in
+# the generated README ("Large files and data folders") and in README.md here (#422).
+
 # Apply CI workflows to an existing repo
 poetry run repo-scaffold apply ci --path . --languages go,gin,python,react
 

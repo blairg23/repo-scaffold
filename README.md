@@ -127,7 +127,10 @@ Defaults:
 - `--name` defaults to `GITHUB_REPO` (if set), otherwise `repo-scaffold-e2e-<UTC timestamp>`
 - `--languages` defaults to `go,python,react`
 - output defaults to `./<name>` relative to CWD, or `$SCAFFOLD_OUTPUT_DIR/<name>` when that env var is set in `.env`
-- scaffolds include `.pre-commit-config.yaml`
+- scaffolds include `.pre-commit-config.yaml` (`pre-commit/pre-commit-hooks` pinned to `v6.0.0`)
+- the pre-commit config caps newly added files at 500 KB (`check-added-large-files`, `args: ["--maxkb=500"]`); app and infra kinds both get it
+- the generated `.gitignore` ignores root data folders `/logs/`, `/data/`, `/exports/`, `/recipes/` plus `*.log` anywhere; root-anchored, so nested `src/<pkg>/data/` stays tracked
+- override in the generated repo: change `--maxkb=` or delete the hook to turn the cap off; `SKIP=check-added-large-files git commit ...` for a one-off. To commit something in a data folder, delete its `.gitignore` line, or change `/data/` to `/data/*` and add `!/data/<file>` (git cannot re-include a file under an ignored folder). The generated README's "Large files and data folders" section says the same
 - Python scaffolds include `tox.ini`; generated CI runs `tox` (`lint`, `type`, `coverage`)
 - scaffolds include `.env.example` and `.claude/settings.local.json` for local GitHub Projects v2 setup; the generated README's "First-time setup" section walks through it with `repo-scaffold` commands only
 

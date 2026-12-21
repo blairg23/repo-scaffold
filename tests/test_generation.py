@@ -889,3 +889,142 @@ def test_validate_pr_template_uses_pull_request_not_target() -> None:
     assert not any("pull_request_target" in ln for ln in on_block)
     assert "    types: [opened, edited, synchronize, reopened]" in on_block
     assert "  validate-pr:" in lines
+
+
+# --- Large-file cap and data-folder ignores (#422) ---------------------------
+
+
+def _app_config(out_dir: Path) -> ScaffoldConfig:
+    return ScaffoldConfig(
+        name="demo",
+        languages=("go", "python", "react"),
+        owner="acme",
+        license_id="apache-2.0",
+        out_dir=out_dir,
+    )
+
+
+def _pre_commit_hooks_block(out_dir: Path) -> dict:
+    yaml = pytest.importorskip("yaml")
+    config = yaml.safe_load((out_dir / ".pre-commit-config.yaml").read_text())
+    blocks = [
+        r
+        for r in config["repos"]
+        if r["repo"] == "https://github.com/pre-commit/pre-commit-hooks"
+    ]
+    assert len(blocks) == 1
+    return blocks[0]
+
+
+@pytest.mark.parametrize("kind", ["app", "infra"])
+def test_scaffold_pre_commit_caps_added_file_size(tmp_path: Path, kind: str) -> None:
+    out_dir = tmp_path / "repo"
+    cfg = _infra_config(out_dir) if kind == "infra" else _app_config(out_dir)
+    generate_scaffold(cfg)
+    block = _pre_commit_hooks_block(out_dir)
+    # Pinned to a released tag, never a branch or a floating ref.
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", block["rev"])
+    assert block["rev"] == generator_module.PRE_COMMIT_HOOKS_REV == "v6.0.0"
+    hooks = {h["id"]: h for h in block["hooks"]}
+    assert hooks["check-added-large-files"]["args"] == ["--maxkb=500"]
+    assert generator_module.LARGE_FILE_MAX_KB == 500
+
+
+@pytest.mark.parametrize("kind", ["app", "infra"])
+def test_scaffold_pre_commit_uses_no_hooks_removed_in_v5_or_v6(
+    tmp_path: Path, kind: str
+) -> None:
+    out_dir = tmp_path / "repo"
+    cfg = _infra_config(out_dir) if kind == "infra" else _app_config(out_dir)
+    generate_scaffold(cfg)
+    ids = {h["id"] for h in _pre_commit_hooks_block(out_dir)["hooks"]}
+    # Both were removed in pre-commit-hooks v6.0.0 (CHANGELOG "Migrating").
+    assert not ids & {"check-byte-order-marker", "fix-encoding-pragma"}
+
+
+@pytest.mark.parametrize("kind", ["app", "infra"])
+def test_scaffold_gitignore_has_root_data_folders(tmp_path: Path, kind: str) -> None:
+    out_dir = tmp_path / "repo"
+    cfg = _infra_config(out_dir) if kind == "infra" else _app_config(out_dir)
+    generate_scaffold(cfg)
+    lines = (out_dir / ".gitignore").read_text().splitlines()
+    for pattern in ("/logs/", "/data/", "/exports/", "/recipes/", "*.log"):
+        assert pattern in lines, pattern
+
+
+def _git_init(path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+
+
+def _ignored(repo: Path, rels: list[str]) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "check-ignore", "--no-index", *rels],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode in (0, 1), proc.stderr
+    return set(proc.stdout.split())
+
+
+@pytest.mark.parametrize("kind", ["app", "infra"])
+def test_scaffold_gitignore_ignores_data_but_not_scaffold_files(
+    tmp_path: Path, kind: str
+) -> None:
+    out_dir = tmp_path / "repo"
+    cfg = _infra_config(out_dir) if kind == "infra" else _app_config(out_dir)
+    generate_scaffold(cfg)
+    _git_init(out_dir)
+
+    data = [
+        "logs/run.txt",
+        "data/dump.csv",
+        "exports/2026-12.json",
+        "recipes/soup.md",
+        "app.log",
+        "nested/deep/worker.log",
+    ]
+    assert _ignored(out_dir, data) == set(data)
+
+    # Root-anchored: nested data folders (package data) stay tracked.
+    nested = ["src/demo/data/schema.json", "web/src/exports/index.ts", "docs/logs/x.md"]
+    assert _ignored(out_dir, nested) == set()
+
+    # Nothing the scaffold itself writes may be ignored.
+    written = [
+        p.relative_to(out_dir).as_posix()
+        for p in out_dir.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(out_dir).parts
+    ]
+    # .claude/settings.local.json is intentionally local-only (pre-#422 rule).
+    assert _ignored(out_dir, written) <= {".claude/settings.local.json"}
+
+
+def test_scaffold_gitignore_documented_opt_out_reincludes_a_file(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "repo"
+    generate_scaffold(_app_config(out_dir))
+    _git_init(out_dir)
+    gitignore = out_dir / ".gitignore"
+    text = gitignore.read_text()
+    # The opt-out the README documents: /data/ -> /data/* plus a negation.
+    assert "\n/data/\n" in text
+    gitignore.write_text(
+        text.replace("\n/data/\n", "\n/data/*\n!/data/schema.json\n", 1)
+    )
+    assert _ignored(out_dir, ["data/schema.json", "data/dump.csv"]) == {"data/dump.csv"}
+
+
+@pytest.mark.parametrize("kind", ["app", "infra"])
+def test_scaffold_readme_documents_large_file_overrides(
+    tmp_path: Path, kind: str
+) -> None:
+    out_dir = tmp_path / "repo"
+    cfg = _infra_config(out_dir) if kind == "infra" else _app_config(out_dir)
+    generate_scaffold(cfg)
+    readme = (out_dir / "README.md").read_text()
+    assert "Large files and data folders" in readme
+    assert "--maxkb=500" in readme
+    assert "SKIP=check-added-large-files" in readme
+    assert "`/data/*`" in readme and "!/data/schema.json" in readme
