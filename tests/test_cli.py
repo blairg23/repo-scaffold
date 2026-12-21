@@ -2630,10 +2630,24 @@ def test_pr_merge(tmp_path, monkeypatch, capsys) -> None:
     import json
     import subprocess
 
+    from repo_scaffold.approval_ops import ApprovalResult
+
     monkeypatch.chdir(tmp_path)
+    # Approval gate (#417) is covered in test_verify_approval.py; pass it here.
+    monkeypatch.setattr(
+        "repo_scaffold.cli._check_approval",
+        lambda *_a, **_kw: ApprovalResult(
+            ok=True,
+            reason="approved",
+            detail="",
+            sha="a" * 40,
+            check_run_id=1,
+            app_id=5973496,
+        ),
+    )
     monkeypatch.setattr(
         "repo_scaffold.cli.pr_merge",
-        lambda repo, pr_number, token, method="squash": subprocess.CompletedProcess(
+        lambda repo, pr_number, token, method="squash", sha=None: subprocess.CompletedProcess(
             args=[],
             returncode=200,
             stdout=json.dumps(

@@ -21,6 +21,12 @@ CODE_QUALITY_FLAG = "--no-code-quality"
 GATE_KEY = "gate"
 GATE_REQUIRED_CHECKS_KEY = "required_checks"
 GATE_CODE_SCANNING_KEY = "code_scanning"
+# gate.approval_app_ids: App ids whose `rook-approved` check run counts for
+# `rs pr verify-approval` / `rs pr merge` (#417). Absent = the Rook App only.
+#   gate:
+#     approval_app_ids:
+#       - 5973496
+GATE_APPROVAL_APP_IDS_KEY = "approval_app_ids"
 _FALSE_VALUES = {"false", "no", "off"}
 
 DEFAULT_STATUS_OPTIONS: list[dict[str, str]] = [
@@ -70,6 +76,9 @@ class ProjectConfig:
     gate_required_checks: list[str] | None = None
     # False = the repo opts out of the code_scanning (CodeQL) rule (#381).
     gate_code_scanning: bool = True
+    # Raw ``gate.approval_app_ids`` entries, None when the key is absent.
+    # Validated by approval_app_ids() (#417).
+    gate_approval_app_ids: list[str] | None = None
 
 
 def default_config() -> ProjectConfig:
@@ -122,7 +131,11 @@ def save_config(config: ProjectConfig, path: Path) -> None:
             lines.append(f"    - {lang}")
     if not config.code_quality:
         lines.append(f"{CODE_QUALITY_KEY}: false")
-    if config.gate_required_checks is not None or not config.gate_code_scanning:
+    if (
+        config.gate_required_checks is not None
+        or not config.gate_code_scanning
+        or config.gate_approval_app_ids is not None
+    ):
         lines.append(f"{GATE_KEY}:")
         if config.gate_required_checks is not None:
             lines.append(f"  {GATE_REQUIRED_CHECKS_KEY}:")
@@ -130,6 +143,10 @@ def save_config(config: ProjectConfig, path: Path) -> None:
                 lines.append(f"    - {check}")
         if not config.gate_code_scanning:
             lines.append(f"  {GATE_CODE_SCANNING_KEY}: false")
+        if config.gate_approval_app_ids is not None:
+            lines.append(f"  {GATE_APPROVAL_APP_IDS_KEY}:")
+            for app_id in config.gate_approval_app_ids:
+                lines.append(f"    - {app_id}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -148,6 +165,7 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
     code_quality = True
     gate_required_checks: list[str] | None = None
     gate_code_scanning = True
+    gate_approval_app_ids: list[str] | None = None
     section: str | None = None
     current: dict[str, str] = {}
 
@@ -166,13 +184,21 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
             section = GATE_KEY if sep and key.strip() == GATE_KEY else None
             continue
 
-        if section in (GATE_KEY, GATE_REQUIRED_CHECKS_KEY):
+        if section in (GATE_KEY, GATE_REQUIRED_CHECKS_KEY, GATE_APPROVAL_APP_IDS_KEY):
             if indent == 2:
                 key, _, value = stripped.partition(":")
                 key = key.strip()
                 if key == GATE_REQUIRED_CHECKS_KEY:
                     gate_required_checks = []
                     section = GATE_REQUIRED_CHECKS_KEY
+                elif key == GATE_APPROVAL_APP_IDS_KEY:
+                    gate_approval_app_ids = []
+                    section = GATE_APPROVAL_APP_IDS_KEY
+                    if value.split("#", 1)[0].strip():
+                        # Inline value (e.g. `[5973496]`): not a format we
+                        # parse. Keep it as one entry so validation refuses
+                        # instead of silently falling back to the default.
+                        gate_approval_app_ids.append(value.strip())
                 else:
                     section = GATE_KEY
                     if key == GATE_CODE_SCANNING_KEY:
@@ -184,6 +210,15 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
                 and gate_required_checks is not None
             ):
                 gate_required_checks.append(
+                    _strip_quotes(stripped[2:].split(" #", 1)[0])
+                )
+            elif (
+                section == GATE_APPROVAL_APP_IDS_KEY
+                and indent == 4
+                and stripped.startswith("- ")
+                and gate_approval_app_ids is not None
+            ):
+                gate_approval_app_ids.append(
                     _strip_quotes(stripped[2:].split(" #", 1)[0])
                 )
             continue
@@ -239,6 +274,7 @@ def _parse_yaml_config(text: str) -> ProjectConfig:
         code_quality=code_quality,
         gate_required_checks=gate_required_checks,
         gate_code_scanning=gate_code_scanning,
+        gate_approval_app_ids=gate_approval_app_ids,
     )
 
 
@@ -451,6 +487,42 @@ def repo_gate_settings(repo_dir: Path, repo: str) -> RepoGateSettings | None:
     return RepoGateSettings(
         required_checks=tuple(checks), code_scanning=config.gate_code_scanning
     )
+
+
+def approval_app_ids(
+    repo_dir: Path, repo: str, default: tuple[int, ...]
+) -> tuple[int, ...]:
+    """App ids allowed to post `repo`'s ``rook-approved`` check run (#417).
+
+    ``gate.approval_app_ids`` in `repo`'s own .repo-scaffold.yml, read only
+    from the root of a verified clone of `repo` (``local_dir_is_clone_of``),
+    so a config in some other checkout can never widen another repo's set.
+    Absent -> `default`. An empty list or a non-numeric entry raises
+    RuntimeError: a bad edit refuses, it never falls back to anything.
+    """
+    if not local_dir_is_clone_of(repo_dir, repo):
+        return default
+    config_file = repo_dir / CONFIG_FILENAME
+    if not config_file.is_file():
+        return default
+    try:
+        text = config_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"{CONFIG_FILENAME}: unreadable ({exc}).") from exc
+    raw_ids = _parse_yaml_config(text).gate_approval_app_ids
+    if raw_ids is None:
+        return default
+    where = f"{CONFIG_FILENAME}: {GATE_KEY}.{GATE_APPROVAL_APP_IDS_KEY}"
+    if not raw_ids:
+        raise RuntimeError(f"{where} is empty; list App ids or remove the key.")
+    ids: list[int] = []
+    for raw in raw_ids:
+        value = raw.strip()
+        if not re.fullmatch(r"[0-9]+", value) or int(value) <= 0:
+            raise RuntimeError(f"{where} entry {raw!r} is not a numeric App id.")
+        if int(value) not in ids:
+            ids.append(int(value))
+    return tuple(ids)
 
 
 def resolve_languages_for_repo(

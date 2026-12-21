@@ -112,6 +112,13 @@ from .github_api import (
     repo_archive,
     token_from_repo,
 )
+from .github_api import http_error_reason as github_http_error_reason
+from .approval_ops import (
+    CONFIG_ERROR,
+    ApprovalResult,
+    resolve_allowed_app_ids,
+    verify_approval,
+)
 from .overwrite_policy import ApplySummary, OverwritePolicy, apply_files
 from .project_config import (
     CONFIG_FILENAME,
@@ -694,6 +701,36 @@ _STATUS_NOT_CHECK_NOTE = (
     "note: a commit status is not a check run; a required check pinned to an "
     "App integration_id ignores it."
 )
+
+
+def _check_approval(
+    repo: str, pr_number: int, token: str | None, *, sha: str | None
+) -> ApprovalResult:
+    """verify_approval with the repo's allowed App ids; a bad config refuses."""
+    try:
+        app_ids = resolve_allowed_app_ids(repo)
+    except RuntimeError as exc:
+        return ApprovalResult(
+            ok=False, reason=CONFIG_ERROR, detail=" ".join(str(exc).split())
+        )
+    return verify_approval(repo, pr_number, token, sha=sha, allowed_app_ids=app_ids)
+
+
+def _pr_verify_approval(ns: argparse.Namespace, repo: str) -> int:
+    """rs pr verify-approval (#417): one line, exit 0 only on a pass.
+
+    Resolves the token itself so a missing token is one refusal line (the
+    shared helper prints a two-line hint). Never prints the token.
+    """
+    from .github_api import owner_of
+
+    token = token_from_repo(Path.cwd(), owner=owner_of(repo))
+    result = _check_approval(repo, ns.pr_number, token, sha=ns.sha)
+    if result.ok:
+        print(result.line())
+        return 0
+    print(result.line(), file=sys.stderr)
+    return 1
 
 
 def _pr_status(ns: argparse.Namespace, repo: str, token: str) -> int:
@@ -2068,7 +2105,28 @@ def build_parser() -> argparse.ArgumentParser:
     pr_resolve_cmd.add_argument("--repo", required=True)
     pr_resolve_cmd.add_argument("--thread-id", required=True, dest="thread_id")
 
-    pr_merge_cmd = pr_sub.add_parser("merge", help="Merge a pull request")
+    pr_verify_cmd = pr_sub.add_parser(
+        "verify-approval",
+        help=(
+            "Exit 0 only if the PR head has a successful rook-approved check run "
+            "from an allowed App (#417)"
+        ),
+    )
+    pr_verify_cmd.add_argument("--repo", required=True)
+    pr_verify_cmd.add_argument("--pr-number", required=True, type=int, dest="pr_number")
+    pr_verify_cmd.add_argument(
+        "--sha",
+        default=None,
+        help="Refuse ('head moved') unless this is exactly the PR's current head",
+    )
+
+    pr_merge_cmd = pr_sub.add_parser(
+        "merge",
+        help=(
+            "Merge a pull request; refuses unless `rs pr verify-approval` passes "
+            "on the current head, and pins the merge to that SHA (#417)"
+        ),
+    )
     pr_merge_cmd.add_argument("--repo", required=True)
     pr_merge_cmd.add_argument("--pr-number", required=True, type=int, dest="pr_number")
     pr_merge_cmd.add_argument(
@@ -4290,6 +4348,8 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
+        if ns.pr_command == "verify-approval":
+            return _pr_verify_approval(ns, target_repo)
         token = _token_for_target_repo(target_repo)
         if token is None:
             return 2
@@ -4442,9 +4502,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.pr_command == "merge":
-            cp = pr_merge(target_repo, ns.pr_number, token, method=ns.method)
+            approval = _check_approval(target_repo, ns.pr_number, token, sha=None)
+            if not approval.ok:
+                print(f"merge {approval.line()}", file=sys.stderr)
+                return 1
+            print(approval.line())
+            cp = pr_merge(
+                target_repo,
+                ns.pr_number,
+                token,
+                method=ns.method,
+                sha=approval.sha,
+            )
             if cp.returncode not in (0, 200):
-                print(cp.stderr.strip() or "Failed merging PR.", file=sys.stderr)
+                # 409 here means the head moved after the approval check.
+                print(
+                    github_http_error_reason(cp, "Failed merging PR."),
+                    file=sys.stderr,
+                )
                 return 1
             result = _json.loads(cp.stdout)
             print(f"PR #{ns.pr_number} merged: {result.get('message', 'OK')}")

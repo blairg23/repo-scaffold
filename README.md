@@ -381,12 +381,33 @@ poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]
 ```
 
 `pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked. Because `rook-approved` is the merge gate's own context, `pr status` refuses it (exit 2, nothing sent, dry-run included) unless you pass `--allow-gate-context`; a status posted with a personal token is only for that gate test, never a real approval. Other contexts need no flag.
+
+`pr verify-approval` (#417) exits 0 only if the PR's **current head** has a successful `rook-approved` **check run** from an allowed GitHub App. Comments never count. It reads `GET /repos/OWNER/REPO/pulls/N` for the head SHA, then every page of `GET /repos/OWNER/REPO/commits/SHA/check-runs?check_name=rook-approved&filter=all`. It keeps only runs whose `app.id` (never the slug) is in the allowed set, takes the newest by `completed_at`, and passes only on `status: completed` + `conclusion: success`. A run that has not completed counts as the newest, so a re-review in progress refuses. A pass prints one stdout line, `approved: sha=SHA check_run=ID app=APP_ID`. Every refusal prints one stderr line, `refused: REASON: detail`, and exits 1:
+
+- `missing`: there is no `rook-approved` run on the head
+- `wrong app`: `rook-approved` runs exist, but only from Apps outside the allowed set
+- `not success`: the newest allowed run concluded something else (a later failure overrides an earlier success)
+- `in progress`: an allowed run is queued or in progress
+- `head moved`: `--sha` is not exactly the current head (use it to pin what you reviewed or will install)
+- `API error`: no token, an HTTP error, a malformed or short page, or more than 100 pages. A token without **Checks: Read** gets `API error: 403: token lacks Checks read`
+- `config error`: a bad `gate.approval_app_ids`
+
+It fails closed and never prints the token. The token comes from `GH_TOKEN`, then `GITHUB_TOKEN_<OWNER>`, the same as every other `pr` command. The allowed set defaults to the Rook App (5973496). A repo can replace it in its own `.repo-scaffold.yml`; like `gate.required_checks`, it is read only from a clone whose remote is exactly `OWNER/REPO`. An empty list or a non-numeric id is an error, never a fallback:
+
+```yaml
+gate:
+  approval_app_ids:
+    - 5973496
+```
+
+`pr merge` runs the same check on the current head first and refuses (`merge refused: ...`, exit 1, nothing sent) unless it passes. It then sends `sha=<verified head>` in the merge request, so GitHub rejects the merge (409) if the head moves between the check and the merge.
 
 ---
 
