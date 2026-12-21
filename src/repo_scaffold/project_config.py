@@ -21,8 +21,10 @@ CODE_QUALITY_FLAG = "--no-code-quality"
 GATE_KEY = "gate"
 GATE_REQUIRED_CHECKS_KEY = "required_checks"
 GATE_CODE_SCANNING_KEY = "code_scanning"
-# gate.approval_app_ids: App ids whose `rook-approved` check run counts for
-# `rs pr verify-approval` / `rs pr merge` (#417). Absent = the Rook App only.
+# gate.approval_app_ids: NARROW the App ids whose `rook-approved` check run
+# counts for `rs pr verify-approval` / `rs pr merge` (#417). Only a subset of
+# the built-in set (the Rook App) is allowed; any other id refuses, since this
+# file lives in the checkout being gated. Absent = the Rook App only.
 #   gate:
 #     approval_app_ids:
 #       - 5973496

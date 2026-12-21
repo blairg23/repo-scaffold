@@ -425,9 +425,32 @@ def test_config_default_when_absent(tmp_path: Path) -> None:
     assert approval_app_ids(tmp_path, REPO, (ROOK,)) == (ROOK,)
 
 
-def test_config_reads_ids(tmp_path: Path) -> None:
-    cfg = "gate:\n  approval_app_ids:\n    - 5973496\n    - 42  # test app\n    - 42\n"
-    assert approval_app_ids(_clone(tmp_path, cfg), REPO, (ROOK,)) == (ROOK, 42)
+def test_config_parser_reads_ids(tmp_path: Path) -> None:
+    # Raw parser only; resolve_allowed_app_ids() decides what is trusted.
+    cfg = "gate:\n  approval_app_ids:\n    - 5973496\n    - 5973496  # dup\n"
+    assert approval_app_ids(_clone(tmp_path, cfg), REPO, (ROOK,)) == (ROOK,)
+
+
+def test_resolve_default_without_config(tmp_path: Path) -> None:
+    assert approval_ops.resolve_allowed_app_ids(REPO, tmp_path) == (ROOK,)
+
+
+def test_resolve_subset_allowed(tmp_path: Path) -> None:
+    root = _clone(tmp_path, f"gate:\n  approval_app_ids:\n    - {ROOK}\n")
+    assert approval_ops.resolve_allowed_app_ids(REPO, root) == (ROOK,)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [[OTHER_APP], [ROOK, OTHER_APP], [OTHER_APP, ROOK], [42]],
+)
+def test_resolve_refuses_widening(tmp_path: Path, ids: list[int]) -> None:
+    # Rook #418 MUST: a repo file must never add a trusted App (15368 =
+    # github-actions could post its own rook-approved run).
+    body = "".join(f"    - {i}\n" for i in ids)
+    root = _clone(tmp_path, f"gate:\n  approval_app_ids:\n{body}")
+    with pytest.raises(RuntimeError, match="may only narrow"):
+        approval_ops.resolve_allowed_app_ids(REPO, root)
 
 
 def test_config_ignored_in_other_repo_clone(tmp_path: Path) -> None:
@@ -555,14 +578,43 @@ def test_cli_bad_config_refuses(
     assert fake.calls == []
 
 
-def test_cli_config_app_ids_used(
-    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ids", [[OTHER_APP], [ROOK, OTHER_APP]])
+def test_cli_config_cannot_widen(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    ids: list[int],
+) -> None:
+    body = "".join(f"    - {i}\n" for i in ids)
+    _clone(cli_env, f"gate:\n  approval_app_ids:\n{body}")
+    # Even a successful rook-approved run from 15368 (or from Rook) must not pass.
+    fake = _fake(monkeypatch, [_page([_run(1, app=OTHER_APP), _run(2)])])
+    assert _cli() == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith(f"refused: {CONFIG_ERROR}: ") and err.count("\n") == 1
+    assert "may only narrow" in err and str(OTHER_APP) in err
+    assert fake.calls == []
+
+
+def test_merge_refuses_when_config_widens(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _clone(cli_env, f"gate:\n  approval_app_ids:\n    - {OTHER_APP}\n")
+    fake = _fake(monkeypatch, [_page([_run(1, app=OTHER_APP)])])
+    assert _merge() == 1
+    assert capsys.readouterr().err.startswith(f"merge refused: {CONFIG_ERROR}: ")
+    assert all(c[0] != "PUT" for c in fake.calls)
+
+
+def test_cli_config_subset_still_passes(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clone(cli_env, f"gate:\n  approval_app_ids:\n    - {ROOK}\n")
     _fake(monkeypatch, [_page([_run(1)])])
-    assert _cli() == 1  # Rook's run no longer counts once the set is overridden
-    _fake(monkeypatch, [_page([_run(1, app=OTHER_APP)])])
     assert _cli() == 0
+    _fake(monkeypatch, [_page([_run(1, app=OTHER_APP)])])
+    assert _cli() == 1  # 15368 never counts
 
 
 # --- rs pr merge gate ---------------------------------------------------------

@@ -64,15 +64,33 @@ def _refuse(reason: str, detail: str, sha: str | None = None) -> ApprovalResult:
 
 
 def resolve_allowed_app_ids(repo: str, repo_dir: Path | None = None) -> tuple[int, ...]:
-    """Allowed App ids for `repo`: its own .repo-scaffold.yml, else the default.
+    """Allowed App ids for `repo`: the built-in set, optionally NARROWED.
 
-    Raises RuntimeError on a bad ``gate.approval_app_ids`` entry.
+    The trust root is the built-in ``DEFAULT_APPROVAL_APP_IDS``, never a file.
+    ``gate.approval_app_ids`` in the repo's .repo-scaffold.yml can only pick a
+    subset of it: that file sits in the checkout being gated, so a PR could
+    otherwise add e.g. github-actions (15368) plus a workflow posting
+    ``rook-approved`` and approve itself (Rook, #418 review).
+
+    Raises RuntimeError on a bad entry or on any id outside the built-in set;
+    the caller turns that into a ``config error`` refusal.
     """
-    return approval_app_ids(
+    configured = approval_app_ids(
         repo_dir if repo_dir is not None else Path.cwd(),
         repo,
         DEFAULT_APPROVAL_APP_IDS,
     )
+    extra = [i for i in configured if i not in DEFAULT_APPROVAL_APP_IDS]
+    if extra:
+        raise RuntimeError(
+            "gate.approval_app_ids may only narrow the built-in set "
+            f"({', '.join(str(i) for i in DEFAULT_APPROVAL_APP_IDS)}); "
+            f"not allowed: {', '.join(str(i) for i in extra)}."
+        )
+    effective = tuple(i for i in configured if i in DEFAULT_APPROVAL_APP_IDS)
+    if not effective:
+        raise RuntimeError("gate.approval_app_ids leaves no allowed App id.")
+    return effective
 
 
 def pr_head_sha(repo: str, pr_number: int, token: str) -> tuple[str | None, str]:
