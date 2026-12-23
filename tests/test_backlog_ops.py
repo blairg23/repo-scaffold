@@ -221,6 +221,9 @@ def test_load_token_from_env_file_and_ensure_gh_auth(
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GH_PROJECT_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_PROJECT_TOKEN", raising=False)
+    for key in list(os.environ):  # per-owner tokens also count since the RS#365 follow-up
+        if key.startswith(("GH_TOKEN_", "GITHUB_TOKEN_")):
+            monkeypatch.delenv(key, raising=False)
     clean_repo_dir = tmp_path / "clean-repo"
     clean_repo_dir.mkdir()
     monkeypatch.chdir(clean_repo_dir)

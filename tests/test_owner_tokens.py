@@ -145,3 +145,73 @@ def test_missing_owner_token_stops_with_fix(
     assert 'GH_TOKEN="$GITHUB_TOKEN_ENKITHOTH" rs issue comment ...' in err
     assert "PRIVATE-BODY-TEXT" not in err
     assert "bg" not in err
+
+
+# --- RS#365 follow-up: backlog_ops (issue view, backlog/project commands) ---
+
+def test_backlog_ensure_auth_accepts_owner_token_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repo_scaffold import backlog_ops
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", "ghp_fake_owner_token")
+    backlog_ops._ensure_gh_auth(tmp_path)  # must not raise "Authenticate first"
+
+
+def test_backlog_ensure_auth_still_refuses_without_any_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repo_scaffold import backlog_ops
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="Authenticate first"):
+        backlog_ops._ensure_gh_auth(tmp_path)
+
+
+def test_backlog_run_gh_uses_the_repo_owners_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repo_scaffold import backlog_ops
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", "tok-enk")
+    monkeypatch.setenv("GITHUB_TOKEN_BLAIRG23", "tok-blair")
+    seen: list[str] = []
+
+    def fake_rest(method, path, token, *a, **kw):
+        seen.append(token)
+        return {"number": 88}
+
+    monkeypatch.setattr(backlog_ops, "rest", fake_rest)
+    monkeypatch.setattr(backlog_ops, "rest_paginated", lambda *a, **kw: [])
+    backlog_ops._run_gh(tmp_path, ["api", "/repos/enkithoth/agents/issues/88"])
+    backlog_ops._run_gh(tmp_path, ["api", "/repos/blairg23/repo-scaffold/issues/365"])
+    assert seen == ["tok-enk", "tok-blair"]
+
+
+def test_backlog_run_gh_names_missing_owner_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repo_scaffold import backlog_ops
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", "tok-enk")
+    cp = backlog_ops._run_gh(tmp_path, ["api", "/repos/someoneelse/x/issues/1"])
+    assert cp.returncode == 1
+    assert "GITHUB_TOKEN_SOMEONEELSE" in cp.stderr
+
+
+@pytest.mark.parametrize(
+    "args,owner",
+    [
+        (["api", "/repos/enkithoth/agents/issues/1"], "enkithoth"),
+        (["api", "--paginate", "repos/blairg23/repo-scaffold/labels?per_page=100"], "blairg23"),
+        (["api", "/orgs/acme/projects"], "acme"),
+        (["api", "/user"], None),
+    ],
+)
+def test_owner_from_endpoint(args: list[str], owner: str | None) -> None:
+    from repo_scaffold import backlog_ops
+
+    assert backlog_ops._owner_from_endpoint(args) == owner

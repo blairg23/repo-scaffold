@@ -23,6 +23,7 @@ from .github_api import (
     project_list,
     project_view,
     rest,
+    owner_token_keys,
     rest_paginated,
     token_from_repo,
 )
@@ -120,8 +121,8 @@ def preflight_project_access(
 ) -> ProjectAccessResult:
     """Read-only Projects v2 permission check; raises RuntimeError when denied."""
     _ensure_gh_auth(repo_dir)
-    token = _get_token(repo_dir)
     owner = (project_owner or _parse_repo_owner(repo)).strip()
+    token = _get_token(repo_dir, owner)
     result = check_project_access(token, owner, project_number=project_number)
     if not result.ok:
         raise RuntimeError(result.message)
@@ -449,14 +450,40 @@ def _ensure_gh_auth(repo_dir: Path) -> None:
     token = os.environ.get("GH_TOKEN")
     if token and not is_placeholder_token(token):
         return
+    # RS#365 follow-up: a per-owner token (GITHUB_TOKEN_<OWNER>) is enough. _run_gh picks
+    # the one for the repo it calls and names the missing variable if the owner has none.
+    if _has_owner_token(os.environ):
+        return
 
     raise RuntimeError(
         "Authenticate first: set GH_TOKEN/GITHUB_TOKEN or github_token in .env."
     )
 
 
-def _get_token(repo_dir: Path) -> str:
-    token = token_from_repo(repo_dir)
+def _has_owner_token(env: dict[str, str] | os._Environ) -> bool:
+    for k, v in env.items():
+        if k.startswith(("GH_TOKEN_", "GITHUB_TOKEN_")) and v and v.strip() \
+                and not is_placeholder_token(v):
+            return True
+    return False
+
+
+def _owner_from_endpoint(args: list[str]) -> str | None:
+    """Owner from the first /repos/<o>/, /orgs/<o>, /users/<o> path in gh-style args."""
+    for a in args:
+        if not isinstance(a, str):
+            continue
+        path = a.split("?", 1)[0].lstrip("/")
+        if path.startswith("https://api.github.com/"):
+            path = path[len("https://api.github.com/"):]
+        parts = path.split("/")
+        if len(parts) >= 2 and parts[0] in ("repos", "orgs", "users") and parts[1]:
+            return parts[1]
+    return None
+
+
+def _get_token(repo_dir: Path, owner: str | None = None) -> str:
+    token = token_from_repo(repo_dir, owner)
     if not token or is_placeholder_token(token):
         raise RuntimeError(
             "Authenticate first: set GH_TOKEN/GITHUB_TOKEN or github_token in .env."
@@ -466,7 +493,15 @@ def _get_token(repo_dir: Path) -> str:
 
 def _run_gh(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     """Route gh CLI args to direct GitHub API calls — no gh binary required."""
-    token = token_from_repo(repo_dir) or ""
+    owner = _owner_from_endpoint(args)
+    token = token_from_repo(repo_dir, owner) or ""
+    if not token and owner:
+        keys = owner_token_keys(owner)
+        var = keys[1] if len(keys) > 1 else f"GITHUB_TOKEN_{owner.upper()}"
+        return subprocess.CompletedProcess(
+            args=args, returncode=1, stdout="",
+            stderr=f"No GitHub token for {owner}: set {var} (or GH_TOKEN).",
+        )
 
     if not args:
         return subprocess.CompletedProcess(
