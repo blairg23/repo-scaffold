@@ -4539,7 +4539,8 @@ def main(argv: list[str] | None = None) -> int:
                 for r in runs:
                     status = r.get("status", "?")
                     conclusion = r.get("conclusion") or status
-                    print(f"  {r.get('name', '?')}: {conclusion}")
+                    url = f"  {r['html_url']}" if r.get("source") == "actions" and r.get("html_url") else ""
+                    print(f"  {r.get('name', '?')}: {conclusion}{url}")
             return 0
 
         if ns.pr_command == "annotations":

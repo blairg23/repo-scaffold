@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1969,6 +1970,15 @@ def pr_checks(
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
     cp2 = rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
+    if cp2.returncode == 403:
+        # Fine-grained tokens without Checks:read get 403 here but can still read
+        # Actions runs (RS#425). App check runs (e.g. rook-approved) are not in that view.
+        print(
+            "note: check-runs returned 403 (token lacks Checks:read); "
+            "showing GitHub Actions workflow runs for the head commit instead.",
+            file=sys.stderr,
+        )
+        return _actions_runs_as_checks(repo, sha, token)
     if cp2.returncode != 0:
         return cp2
     try:
@@ -1989,6 +1999,41 @@ def pr_checks(
         return _ok(json.dumps(list(seen.values())))
     except (json.JSONDecodeError, AttributeError):
         return _err("Unexpected response from check-runs API.")
+
+
+def _actions_runs_as_checks(
+    repo: str, sha: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """Actions workflow runs at `sha`, shaped like check runs (latest per workflow name)."""
+    cp = rest("GET", f"/repos/{repo}/actions/runs?head_sha={sha}&per_page=100", token)
+    if cp.returncode != 0:
+        return cp
+    try:
+        payload = json.loads(cp.stdout)
+        items = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return _err("Unexpected response from actions/runs API.")
+        seen: dict[str, dict[str, object]] = {}
+        for run in items:
+            if not isinstance(run, dict) or run.get("head_sha") not in (None, sha):
+                continue
+            n = str(run.get("name", ""))
+            run_id = run.get("id", 0)
+            seen_id = seen[n].get("id", 0) if n in seen else 0
+            if n not in seen or (
+                isinstance(run_id, int) and isinstance(seen_id, int) and run_id > seen_id
+            ):
+                seen[n] = {
+                    "id": run_id,
+                    "name": n,
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
+                    "html_url": run.get("html_url"),
+                    "source": "actions",
+                }
+        return _ok(json.dumps(list(seen.values())))
+    except (json.JSONDecodeError, AttributeError):
+        return _err("Unexpected response from actions/runs API.")
 
 
 def pr_wait(
