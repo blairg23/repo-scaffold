@@ -44,3 +44,11 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(create_ops, "_plan_code_scanning_default_setup", _standard)
+
+
+@pytest.fixture(autouse=True)
+def _no_merge_hold_from_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host may set $AGENTS_ROOT with a live shared/MERGE-HOLD file in it;
+    unit tests must not see it. tests/test_merge_hold.py sets its own."""
+    monkeypatch.delenv("AGENTS_ROOT", raising=False)
+    monkeypatch.delenv("RS_MERGE_HOLD_FILE", raising=False)
