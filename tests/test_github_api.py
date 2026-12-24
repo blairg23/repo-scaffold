@@ -2232,3 +2232,97 @@ def test_pr_check_sop_paginates_all_threads() -> None:
     assert report[0]["compliant"] is True
     assert report[1]["thread_id"] == "PRRT_P2"
     assert report[1]["compliant"] is False
+
+
+# ---------------------------------------------------------------------------
+# pr_checks: 403 fallback to Actions runs (RS#425)
+# ---------------------------------------------------------------------------
+
+
+def _actions_payload(sha: str = "abc123") -> dict:
+    return {
+        "total_count": 3,
+        "workflow_runs": [
+            {"id": 10, "name": "CI", "head_sha": sha, "status": "completed",
+             "conclusion": "failure", "html_url": "https://x/runs/10"},
+            {"id": 11, "name": "CI", "head_sha": sha, "status": "completed",
+             "conclusion": "success", "html_url": "https://x/runs/11"},
+            {"id": 12, "name": "Lint", "head_sha": sha, "status": "in_progress",
+             "conclusion": None, "html_url": "https://x/runs/12"},
+            {"id": 13, "name": "Other", "head_sha": "zzz", "status": "completed",
+             "conclusion": "failure", "html_url": "https://x/runs/13"},
+        ],
+    }
+
+
+def test_pr_checks_403_falls_back_to_actions_runs(capsys) -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    forbidden = json.dumps({"message": "Resource not accessible by personal access token"})
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, forbidden),
+            _mock_resp(200, json.dumps(_actions_payload())),
+        ],
+    ) as m:
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode == 0
+    runs = {r["name"]: r for r in json.loads(cp.stdout)}
+    assert set(runs) == {"CI", "Lint"}  # other-SHA run dropped
+    assert runs["CI"]["conclusion"] == "success"  # latest id wins
+    assert runs["CI"]["source"] == "actions"
+    assert runs["CI"]["html_url"] == "https://x/runs/11"
+    assert runs["Lint"]["status"] == "in_progress"
+    assert "actions/runs?head_sha=abc123" in m.call_args_list[2].args[0].full_url
+    assert "403" in capsys.readouterr().err
+
+
+def test_pr_checks_with_checks_read_does_not_fall_back(capsys) -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    runs_payload = {"total_count": 1, "check_runs": [
+        {"id": 1, "name": "CI", "status": "completed", "conclusion": "success"}]}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)),
+                     _mock_resp(200, json.dumps(runs_payload))],
+    ) as m:
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode == 0
+    assert m.call_count == 2
+    assert "source" not in json.loads(cp.stdout)[0]
+    assert capsys.readouterr().err == ""
+
+
+def test_pr_checks_other_errors_not_masked() -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(404, "{}")],
+    ):
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode == 404
+
+
+def test_pr_checks_fallback_error_is_returned() -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)),
+                     _http_error(403, "{}"), _http_error(403, "{}")],
+    ):
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode == 403
+
+
+def test_pr_wait_uses_fallback() -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    done = {"workflow_runs": [{"id": 1, "name": "CI", "head_sha": "abc123",
+                               "status": "completed", "conclusion": "success"}]}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
+                     _mock_resp(200, json.dumps(done))],
+    ):
+        cp = github_api.pr_wait("owner/repo", 42, "tok", interval=0, timeout=5)
+    assert cp.returncode == 0
