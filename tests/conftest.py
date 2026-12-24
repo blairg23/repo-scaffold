@@ -47,8 +47,11 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_merge_hold_from_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The host may set $AGENTS_ROOT with a live shared/MERGE-HOLD file in it;
-    unit tests must not see it. tests/test_merge_hold.py sets its own."""
-    monkeypatch.delenv("AGENTS_ROOT", raising=False)
+def _no_merge_hold_from_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The host may have a live $AGENTS_ROOT/shared/MERGE-HOLD (or the default
+    agents path may hold one); unit tests must not see it. Point AGENTS_ROOT at
+    an empty temp dir. tests/test_merge_hold.py sets its own."""
+    monkeypatch.setenv("AGENTS_ROOT", str(tmp_path_factory.mktemp("agents-root")))
     monkeypatch.delenv("RS_MERGE_HOLD_FILE", raising=False)
