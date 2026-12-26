@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -62,6 +63,7 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _WATCHED_REPOS = pytest.StashKey[list[Path]]()
+_CLEANUP_DIR = pytest.StashKey[Path]()
 
 
 def stray_credential_files(repos: list[Path]) -> list[Path]:
@@ -115,6 +117,7 @@ def pytest_configure(config: pytest.Config) -> None:
                 returncode=4,
             )
         root = Path(given).resolve().parent
+        cleanup = None
     else:
         safe = _safe_temp_root()
         if safe is None:
@@ -124,7 +127,12 @@ def pytest_configure(config: pytest.Config) -> None:
             )
         root = Path(tempfile.mkdtemp(prefix="rs-pytest-", dir=safe))
         config.option.basetemp = str(root / "basetemp")
+        cleanup = root
     sandbox = Path(tempfile.mkdtemp(prefix="sandbox-", dir=root))
+    # Setting basetemp skips pytest's own numbered-dir retention, so remove
+    # what this hook made at the end: the whole auto root, or just the
+    # sandbox next to a caller's --basetemp. RS_KEEP_TEST_TMP=1 keeps it.
+    config.stash[_CLEANUP_DIR] = cleanup if cleanup is not None else sandbox
     home = sandbox / "home"
     home.mkdir()
     gitconfig = home / ".gitconfig"
@@ -165,3 +173,11 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             file=sys.stderr,
         )
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Remove the sandbox this conftest created, unless RS_KEEP_TEST_TMP=1."""
+    target = config.stash.get(_CLEANUP_DIR, None)
+    if target is None or os.environ.get("RS_KEEP_TEST_TMP") == "1":
+        return
+    shutil.rmtree(target, ignore_errors=True)
