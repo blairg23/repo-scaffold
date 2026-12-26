@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -64,6 +65,9 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 
 _WATCHED_REPOS = pytest.StashKey[list[Path]]()
 _CLEANUP_DIR = pytest.StashKey[Path]()
+# Env var names present right after pytest_configure's scrub (tests may set
+# GH_TOKEN etc. later, so the sandbox test checks this snapshot).
+ENV_AFTER_SCRUB: frozenset[str] = frozenset()
 
 
 def stray_credential_files(repos: list[Path]) -> list[Path]:
@@ -94,6 +98,59 @@ def _safe_temp_root() -> Path | None:
     return None
 
 
+# Git env vars that point git at a specific repo (GIT_DIR, GIT_WORK_TREE,
+# GIT_COMMON_DIR, ...). An inherited one makes `git rev-parse` inside a test
+# resolve to the caller's repo instead of the sandbox (#430, Rook). Used if
+# `git rev-parse --local-env-vars` can't run.
+_GIT_LOCAL_ENV_FALLBACK = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
+
+
+def git_local_env_vars() -> list[str]:
+    """Names git treats as repo-local (`git rev-parse --local-env-vars`)."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        out = []
+    return sorted(set(out) | set(_GIT_LOCAL_ENV_FALLBACK))
+
+
+def scrubbed_env_names(env: dict[str, str] | os._Environ[str]) -> list[str]:
+    """Every env var the sandbox removes: repo-pointing git vars and GitHub tokens."""
+    git_vars = set(git_local_env_vars())
+    return sorted(
+        k
+        for k in env
+        if k in git_vars
+        or k.startswith("GIT_CONFIG_KEY_")
+        or k.startswith("GIT_CONFIG_VALUE_")
+        or k in ("GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        or k.startswith("GITHUB_TOKEN")
+    )
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     # Repos the suite must never leave credentials in (checked again at the end):
@@ -103,9 +160,18 @@ def pytest_configure(config: pytest.Config) -> None:
         repo_of = enclosing_git_repo(Path(raw)) if raw else None
         if repo_of is not None:
             watched.add(repo_of)
-    config.stash[_WATCHED_REPOS] = sorted(
-        r for r in (enclosing_git_repo(w) for w in watched) if r is not None
-    )
+    repos = {r for r in (enclosing_git_repo(w) for w in watched) if r is not None}
+    # An inherited GIT_DIR / GIT_COMMON_DIR is watched as-is (it is the git
+    # dir itself), then removed with the other repo-pointing vars below.
+    for name in ("GIT_DIR", "GIT_COMMON_DIR"):
+        raw = os.environ.get(name)
+        if raw and Path(raw).is_dir():
+            repos.add(Path(raw).resolve())
+    config.stash[_WATCHED_REPOS] = sorted(repos)
+    for name in scrubbed_env_names(os.environ):
+        del os.environ[name]
+    global ENV_AFTER_SCRUB
+    ENV_AFTER_SCRUB = frozenset(os.environ)
     given = config.option.basetemp
     if given:
         repo = enclosing_git_repo(

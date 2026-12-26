@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from conftest import enclosing_git_repo, stray_credential_files
+from conftest import enclosing_git_repo, scrubbed_env_names, stray_credential_files
 
 
 def test_tmp_path_is_outside_every_git_repo(tmp_path: Path) -> None:
@@ -51,3 +51,46 @@ def test_stray_credential_files_finds_lock_and_store(tmp_path: Path) -> None:
     (repo / ".git-credentials").write_text("x", encoding="utf-8")
     found = {p.name for p in stray_credential_files([repo])}
     assert found == {".git-credentials.lock", ".git-credentials"}
+
+
+def test_repo_pointing_git_vars_and_github_tokens_are_cleared() -> None:
+    # pytest_configure removed these before any test ran (#430, Rook).
+    # Checked on the snapshot: some tests set GH_TOKEN themselves later.
+    import conftest
+
+    assert conftest.ENV_AFTER_SCRUB, "pytest_configure did not run the scrub"
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ):
+        assert name not in conftest.ENV_AFTER_SCRUB, name
+
+
+def test_scrubbed_env_names_covers_git_local_vars_and_tokens() -> None:
+    env = {
+        "GIT_DIR": "/x/.git",
+        "GIT_COMMON_DIR": "/x/.git",
+        "GIT_WORK_TREE": "/x",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "store",
+        "GH_TOKEN": "t",
+        "GITHUB_TOKEN_ENKITHOTH": "t",
+        "PATH": "/bin",
+        "GIT_CONFIG_GLOBAL": "/sandbox/.gitconfig",
+    }
+    got = scrubbed_env_names(env)
+    assert "PATH" not in got and "GIT_CONFIG_GLOBAL" not in got
+    for name in (
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GH_TOKEN",
+        "GITHUB_TOKEN_ENKITHOTH",
+    ):
+        assert name in got, name
