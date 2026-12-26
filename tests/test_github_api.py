@@ -2326,3 +2326,56 @@ def test_pr_wait_uses_fallback() -> None:
     ):
         cp = github_api.pr_wait("owner/repo", 42, "tok", interval=0, timeout=5)
     assert cp.returncode == 0
+
+
+def test_pr_checks_fallback_reads_every_page() -> None:
+    """Codex P2 on #426: a failing run on page 2 must not be hidden by 100 green runs."""
+    pr_data = {"head": {"sha": "abc123"}}
+    page1 = {"total_count": 101, "workflow_runs": [
+        {"id": 1000 + i, "name": "check-sop", "head_sha": "abc123",
+         "status": "completed", "conclusion": "success"} for i in range(100)]}
+    page2 = {"total_count": 101, "workflow_runs": [
+        {"id": 5, "name": "CI", "head_sha": "abc123",
+         "status": "completed", "conclusion": "failure"}]}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
+                     _mock_resp(200, json.dumps(page1)), _mock_resp(200, json.dumps(page2))],
+    ) as m:
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode == 0
+    runs = {r["name"]: r for r in json.loads(cp.stdout)}
+    assert runs["CI"]["conclusion"] == "failure"
+    assert "page=2" in m.call_args_list[3].args[0].full_url
+
+
+def test_pr_wait_fallback_fails_on_page_two_failure() -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    page1 = {"total_count": 101, "workflow_runs": [
+        {"id": 1000 + i, "name": "check-sop", "head_sha": "abc123",
+         "status": "completed", "conclusion": "success"} for i in range(100)]}
+    page2 = {"total_count": 101, "workflow_runs": [
+        {"id": 5, "name": "CI", "head_sha": "abc123",
+         "status": "completed", "conclusion": "failure"}]}
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
+                     _mock_resp(200, json.dumps(page1)), _mock_resp(200, json.dumps(page2))],
+    ):
+        cp = github_api.pr_wait("owner/repo", 42, "tok", interval=0, timeout=5)
+    assert cp.returncode != 0
+
+
+def test_pr_checks_fallback_fails_closed_past_page_cap() -> None:
+    pr_data = {"head": {"sha": "abc123"}}
+    full = {"total_count": 99999, "workflow_runs": [
+        {"id": i, "name": "check-sop", "head_sha": "abc123",
+         "status": "completed", "conclusion": "success"} for i in range(100)]}
+    pages = [_mock_resp(200, json.dumps(full)) for _ in range(github_api._MAX_RUN_PAGES)]
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"), *pages],
+    ):
+        cp = github_api.pr_checks("owner/repo", 42, "tok")
+    assert cp.returncode != 0
+    assert "can't confirm" in cp.stderr

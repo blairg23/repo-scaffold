@@ -2004,15 +2004,41 @@ def pr_checks(
 def _actions_runs_as_checks(
     repo: str, sha: str, token: str
 ) -> subprocess.CompletedProcess[str]:
-    """Actions workflow runs at `sha`, shaped like check runs (latest per workflow name)."""
-    cp = rest("GET", f"/repos/{repo}/actions/runs?head_sha={sha}&per_page=100", token)
-    if cp.returncode != 0:
-        return cp
-    try:
-        payload = json.loads(cp.stdout)
-        items = payload.get("workflow_runs") if isinstance(payload, dict) else None
-        if not isinstance(items, list):
+    """Actions workflow runs at `sha`, shaped like check runs (latest per workflow name).
+
+    Reads every page (like ``pr_rerun``): after many re-runs of one workflow, another
+    workflow's newest run can sit past page 1, and a truncated list could report
+    "all passed". Fails closed if the runs don't fit in ``_MAX_RUN_PAGES`` pages.
+    """
+    items: list[object] = []
+    complete = False
+    for page in range(1, _MAX_RUN_PAGES + 1):
+        cp = rest(
+            "GET",
+            f"/repos/{repo}/actions/runs?head_sha={sha}"
+            f"&per_page={_RUNS_PER_PAGE}&page={page}",
+            token,
+        )
+        if cp.returncode != 0:
+            return cp
+        try:
+            payload = json.loads(cp.stdout)
+        except json.JSONDecodeError:
             return _err("Unexpected response from actions/runs API.")
+        batch = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        if not isinstance(batch, list):
+            return _err("Unexpected response from actions/runs API.")
+        items.extend(batch)
+        total = payload.get("total_count")
+        if len(batch) < _RUNS_PER_PAGE or (isinstance(total, int) and len(items) >= total):
+            complete = True
+            break
+    if not complete:
+        return _err(
+            f"More than {_MAX_RUN_PAGES * _RUNS_PER_PAGE} Actions runs at {sha[:12]}; "
+            "can't confirm every workflow's latest run."
+        )
+    try:
         seen: dict[str, dict[str, object]] = {}
         for run in items:
             if not isinstance(run, dict) or run.get("head_sha") not in (None, sha):

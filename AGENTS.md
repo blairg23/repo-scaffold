@@ -270,13 +270,15 @@ poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TI
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
 poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
-poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]  # 403 without Checks: Read -> Actions runs only, no app checks (#425)
 poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
 ```
 
 `pr wait` polls until all checks pass (exit 0), any check fails (exit 1), or the timeout
 is reached (exit 2, default 30 min). Use it to block an agent loop on CI.
+
+**Without Checks: Read (#425).** If the token gets 403 from the check-runs API, `pr checks` and `pr wait` print a one-line stderr note and fall back to GitHub Actions workflow runs at the head SHA (every page, latest run per workflow; fails closed past 1,000 runs). That view covers Actions workflows ONLY: app check runs such as `rook-approved` are not in it, so exit 0 from `pr wait` then means "Actions passed", not "every check passed". Always confirm the gate separately with `pr verify-approval` (needs Checks: Read; fails closed).
 
 **Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
 check the body against the target repo's issue/PR templates *before* any write to GitHub.
