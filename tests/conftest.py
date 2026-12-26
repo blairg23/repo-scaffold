@@ -81,14 +81,22 @@ def _safe_temp_root() -> Path | None:
 def pytest_configure(config: pytest.Config) -> None:
     given = config.option.basetemp
     if given:
-        repo = enclosing_git_repo(Path(given).parent if not Path(given).exists() else Path(given))
+        repo = enclosing_git_repo(
+            Path(given).parent if not Path(given).exists() else Path(given)
+        )
         if repo is not None:
-            pytest.exit(f"refusing to run: --basetemp {given} is inside git repo {repo} (#430)", returncode=4)
+            pytest.exit(
+                f"refusing to run: --basetemp {given} is inside git repo {repo} (#430)",
+                returncode=4,
+            )
         root = Path(given).resolve().parent
     else:
         safe = _safe_temp_root()
         if safe is None:
-            pytest.exit("refusing to run: no temp dir outside a git repo (set TMPDIR) (#430)", returncode=4)
+            pytest.exit(
+                "refusing to run: no temp dir outside a git repo (set TMPDIR) (#430)",
+                returncode=4,
+            )
         root = Path(tempfile.mkdtemp(prefix="rs-pytest-", dir=safe))
         config.option.basetemp = str(root / "basetemp")
     sandbox = Path(tempfile.mkdtemp(prefix="sandbox-", dir=root))
@@ -115,4 +123,7 @@ def pytest_configure(config: pytest.Config) -> None:
     for checked in (root, gitconfig):
         repo = enclosing_git_repo(checked)
         if repo is not None:
-            pytest.exit(f"refusing to run: {checked} is inside git repo {repo} (#430)", returncode=4)
+            pytest.exit(
+                f"refusing to run: {checked} is inside git repo {repo} (#430)",
+                returncode=4,
+            )

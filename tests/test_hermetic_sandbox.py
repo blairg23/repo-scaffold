@@ -12,7 +12,10 @@ from conftest import enclosing_git_repo
 def test_tmp_path_is_outside_every_git_repo(tmp_path: Path) -> None:
     assert enclosing_git_repo(tmp_path) is None
     cp = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=tmp_path, capture_output=True, text=True
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
     )
     assert cp.returncode != 0  # git finds no repo above tmp_path
 
@@ -26,7 +29,9 @@ def test_home_and_git_config_are_sandboxed(tmp_path: Path) -> None:
     assert root in home.parents and root in tmp_path.resolve().parents
     cp = subprocess.run(
         ["git", "config", "--global", "--show-origin", "user.email"],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert str(gitconfig) in cp.stdout and "tests@example.invalid" in cp.stdout
 
