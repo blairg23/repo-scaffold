@@ -441,6 +441,8 @@ poetry run pytest tests/test_cli.py -q    # CLI only
 poetry run tox -e precommit               # full gate (format + lint + type + coverage)
 ```
 
+The suite is sealed off (#430): `tests/conftest.py` puts tmp, HOME and the global git config in a sandbox outside any git repo (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CEILING_DIRECTORIES`), and pytest exits 4 if it can't (e.g. `--basetemp` inside a repo). Don't rely on your real `~/.gitconfig` in tests.
+
 ## Pre-commit
 Runs `tox -e precommit` on every commit. Must pass before commit lands.
 Format with `poetry run black src tests` if it fails on formatting.

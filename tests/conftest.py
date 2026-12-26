@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
+
 import pytest
 
 import repo_scaffold.backlog_ops as backlog_ops
@@ -44,3 +48,71 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(create_ops, "_plan_code_scanning_default_setup", _standard)
+
+
+# ---------------------------------------------------------------------------
+# Hermetic sandbox (#430). A dev box once had TMPDIR inside another git checkout:
+# tmp_path landed inside that repo, and the configure_auth "not a repo" tests
+# rewrote ITS credential.helper and .git/.git-credentials. So, before any test:
+# tmp, HOME and git's global/system config all point into a sandbox that is not
+# inside any git repo, git can't search above it, and pytest refuses to start
+# if that can't be guaranteed.
+# ---------------------------------------------------------------------------
+
+
+def enclosing_git_repo(path: Path) -> Path | None:
+    """The first directory at or above `path` that holds a `.git`, else None."""
+    p = path.resolve()
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def _safe_temp_root() -> Path | None:
+    candidates = [os.environ.get("TMPDIR"), tempfile.gettempdir(), "/tmp"]
+    for c in candidates:
+        if c and Path(c).is_dir() and enclosing_git_repo(Path(c)) is None:
+            return Path(c).resolve()
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    given = config.option.basetemp
+    if given:
+        repo = enclosing_git_repo(Path(given).parent if not Path(given).exists() else Path(given))
+        if repo is not None:
+            pytest.exit(f"refusing to run: --basetemp {given} is inside git repo {repo} (#430)", returncode=4)
+        root = Path(given).resolve().parent
+    else:
+        safe = _safe_temp_root()
+        if safe is None:
+            pytest.exit("refusing to run: no temp dir outside a git repo (set TMPDIR) (#430)", returncode=4)
+        root = Path(tempfile.mkdtemp(prefix="rs-pytest-", dir=safe))
+        config.option.basetemp = str(root / "basetemp")
+    sandbox = Path(tempfile.mkdtemp(prefix="sandbox-", dir=root))
+    home = sandbox / "home"
+    home.mkdir()
+    gitconfig = home / ".gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = repo-scaffold tests\n\temail = tests@example.invalid\n"
+        "[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    os.environ.update(
+        {
+            "TMPDIR": str(root),
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": str(root),
+        }
+    )
+    tempfile.tempdir = str(root)
+    for checked in (root, gitconfig):
+        repo = enclosing_git_repo(checked)
+        if repo is not None:
+            pytest.exit(f"refusing to run: {checked} is inside git repo {repo} (#430)", returncode=4)
