@@ -6,7 +6,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from conftest import enclosing_git_repo, scrubbed_env_names, stray_credential_files
+from conftest import (
+    enclosing_git_repo,
+    real_git_dir,
+    scrubbed_env_names,
+    stray_credential_files,
+)
 
 
 def test_tmp_path_is_outside_every_git_repo(tmp_path: Path) -> None:
@@ -94,3 +99,21 @@ def test_scrubbed_env_names_covers_git_local_vars_and_tokens() -> None:
         "GITHUB_TOKEN_ENKITHOTH",
     ):
         assert name in got, name
+
+
+def test_real_git_dir_follows_a_linked_worktree(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    subprocess.run(
+        ["git", "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True
+    )
+    wt = tmp_path / "wt"
+    subprocess.run(
+        ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(wt)],
+        check=True,
+    )
+    assert (wt / ".git").is_file()
+    common = real_git_dir(wt)
+    assert common == (main / ".git").resolve()
+    (common / ".git-credentials").write_text("x")
+    assert stray_credential_files([common]) == [common / ".git-credentials"]

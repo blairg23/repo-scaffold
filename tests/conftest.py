@@ -151,6 +151,28 @@ def scrubbed_env_names(env: dict[str, str] | os._Environ[str]) -> list[str]:
     )
 
 
+def real_git_dir(path: Path) -> Path | None:
+    """The common git dir for `path` (`git rev-parse --git-common-dir`), else None."""
+    try:
+        out = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(path),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(out).resolve() if out else None
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     # Repos the suite must never leave credentials in (checked again at the end):
@@ -167,9 +189,12 @@ def pytest_configure(config: pytest.Config) -> None:
         raw = os.environ.get(name)
         if raw and Path(raw).is_dir():
             repos.add(Path(raw).resolve())
-    config.stash[_WATCHED_REPOS] = sorted(repos)
     for name in scrubbed_env_names(os.environ):
         del os.environ[name]
+    # In a linked worktree `.git` is a file; credentials land in the real
+    # (common) git dir, so watch that too (#430, Rook).
+    repos |= {d for d in (real_git_dir(r) for r in list(repos)) if d is not None}
+    config.stash[_WATCHED_REPOS] = sorted(repos)
     global ENV_AFTER_SCRUB
     ENV_AFTER_SCRUB = frozenset(os.environ)
     given = config.option.basetemp
