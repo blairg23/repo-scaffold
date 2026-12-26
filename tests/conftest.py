@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -60,6 +61,20 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+_WATCHED_REPOS = pytest.StashKey[list[Path]]()
+
+
+def stray_credential_files(repos: list[Path]) -> list[Path]:
+    """Every `.git-credentials*` file in these repos' .git dirs (or worktree roots)."""
+    found: list[Path] = []
+    for repo in repos:
+        git = repo / ".git"
+        for where in (git, repo):
+            if where.is_dir():
+                found.extend(sorted(where.glob(".git-credentials*")))
+    return found
+
+
 def enclosing_git_repo(path: Path) -> Path | None:
     """The first directory at or above `path` that holds a `.git`, else None."""
     p = path.resolve()
@@ -79,6 +94,16 @@ def _safe_temp_root() -> Path | None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    # Repos the suite must never leave credentials in (checked again at the end):
+    # the repo under test, and any repo around the caller's cwd/TMPDIR/HOME.
+    watched = {config.rootpath}
+    for raw in (os.getcwd(), os.environ.get("TMPDIR"), os.environ.get("HOME")):
+        repo_of = enclosing_git_repo(Path(raw)) if raw else None
+        if repo_of is not None:
+            watched.add(repo_of)
+    config.stash[_WATCHED_REPOS] = sorted(
+        r for r in (enclosing_git_repo(w) for w in watched) if r is not None
+    )
     given = config.option.basetemp
     if given:
         repo = enclosing_git_repo(
@@ -127,3 +152,16 @@ def pytest_configure(config: pytest.Config) -> None:
                 f"refusing to run: {checked} is inside git repo {repo} (#430)",
                 returncode=4,
             )
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run if any watched repo holds a `.git-credentials*` file (#430, Rook)."""
+    stray = stray_credential_files(session.config.stash.get(_WATCHED_REPOS, []))
+    if stray:
+        names = ", ".join(str(p) for p in stray)
+        print(
+            f"\nERROR: credential file(s) inside a real repo after the tests: {names} "
+            "(#430). Move them out of the repo and rotate the token.",
+            file=sys.stderr,
+        )
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED

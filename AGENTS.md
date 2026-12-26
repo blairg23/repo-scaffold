@@ -730,7 +730,7 @@ poetry run tox -e precommit              # full gate: format + lint + type + cov
 
 Coverage must stay at or above 70%.
 
-The suite is sealed off (#430): `tests/conftest.py` puts tmp, HOME and the global git config in a sandbox outside any git repo (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CEILING_DIRECTORIES`), and pytest exits 4 if it can't (e.g. `--basetemp` inside a repo). Don't rely on your real `~/.gitconfig` in tests.
+The suite is sealed off (#430): `tests/conftest.py` puts tmp, HOME and the global git config in a sandbox outside any git repo (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CEILING_DIRECTORIES`), and pytest exits 4 if it can't (e.g. `--basetemp` inside a repo). Don't rely on your real `~/.gitconfig` in tests. The run also fails if any `.git-credentials*` file is left in the repo under test or a repo around cwd/TMPDIR/HOME.
 
 ---
 

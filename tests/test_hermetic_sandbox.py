@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from conftest import enclosing_git_repo
+from conftest import enclosing_git_repo, stray_credential_files
 
 
 def test_tmp_path_is_outside_every_git_repo(tmp_path: Path) -> None:
@@ -41,3 +41,13 @@ def test_enclosing_git_repo_detects_a_repo(tmp_path: Path) -> None:
     (tmp_path / "r" / "a" / "b").mkdir(parents=True)
     assert enclosing_git_repo(tmp_path / "r" / "a" / "b") == (tmp_path / "r").resolve()
     assert enclosing_git_repo(tmp_path) is None
+
+
+def test_stray_credential_files_finds_lock_and_store(tmp_path: Path) -> None:
+    repo = tmp_path / "r"
+    (repo / ".git").mkdir(parents=True)
+    assert stray_credential_files([repo]) == []
+    (repo / ".git" / ".git-credentials.lock").write_text("x", encoding="utf-8")
+    (repo / ".git-credentials").write_text("x", encoding="utf-8")
+    found = {p.name for p in stray_credential_files([repo])}
+    assert found == {".git-credentials.lock", ".git-credentials"}
