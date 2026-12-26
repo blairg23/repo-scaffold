@@ -300,6 +300,21 @@ An incomplete run refuses. Pass `--sha` to pin the SHA you reviewed or will inst
 head refuses with `head moved`. `pr merge` runs the same check first (`merge refused: ...` on
 failure) and sends `sha=<verified head>` so GitHub rejects the merge (409) if the head moves.
 
+**Merge hold (#428).** `pr merge` also refuses while a merge-hold file exists, and it checks
+this before the approval gate. rs uses the first of these as an absolute path, never relative
+to the cwd:
+1. `$RS_MERGE_HOLD_FILE` (one explicit file, mainly for tests)
+2. `$AGENTS_ROOT/shared/MERGE-HOLD`
+3. `/mnt/cloud_drives/Dropbox/Projects/Software/agents/shared/MERGE-HOLD` (the default agents
+   checkout on workpony)
+
+Nothing needs to be set for the hold to work: with neither env var set, rs uses the default
+path. It fails closed. A relative path, an agents root that isn't a readable directory, or any
+error except "file not found" while checking the file counts as a hold. **To turn the hold on**,
+create the file, with a line saying why and until when (rs prints it in the refusal). **To lift
+it**, delete the file. This only stops merges made through rs: the GitHub UI or a raw API call
+can still merge.
+
 ### Docker containers
 
 ```bash

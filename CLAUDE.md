@@ -428,6 +428,9 @@ Do not use `workspace` commands -- they are obsolete.
 
 - **No approval requests.** Do the work, push a PR. The PR is the gate.
 - **Only the repo owner merges PRs.** Never call `pr merge`.
+  While the merge-hold file exists (`$RS_MERGE_HOLD_FILE`, else `$AGENTS_ROOT/shared/MERGE-HOLD`,
+  else the default agents checkout's `shared/MERGE-HOLD`; #428), `pr merge` refuses for
+  everyone. It fails closed if the file can't be checked. Delete the file to lift the hold. See AGENTS.md.
 - **Fix CI and review comments immediately.** Push the fix, don't ask.
 - **Never run `docker` or `workspace` commands from inside a container.**
   You are already in the right place. Just work.
