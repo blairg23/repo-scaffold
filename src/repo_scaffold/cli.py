@@ -4539,7 +4539,11 @@ def main(argv: list[str] | None = None) -> int:
                 for r in runs:
                     status = r.get("status", "?")
                     conclusion = r.get("conclusion") or status
-                    url = f"  {r['html_url']}" if r.get("source") == "actions" and r.get("html_url") else ""
+                    url = (
+                        f"  {r['html_url']}"
+                        if r.get("source") == "actions" and r.get("html_url")
+                        else ""
+                    )
                     print(f"  {r.get('name', '?')}: {conclusion}{url}")
             return 0
 

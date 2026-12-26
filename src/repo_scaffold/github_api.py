@@ -2030,7 +2030,9 @@ def _actions_runs_as_checks(
             return _err("Unexpected response from actions/runs API.")
         items.extend(batch)
         total = payload.get("total_count")
-        if len(batch) < _RUNS_PER_PAGE or (isinstance(total, int) and len(items) >= total):
+        if len(batch) < _RUNS_PER_PAGE or (
+            isinstance(total, int) and len(items) >= total
+        ):
             complete = True
             break
     if not complete:
@@ -2047,7 +2049,9 @@ def _actions_runs_as_checks(
             run_id = run.get("id", 0)
             seen_id = seen[n].get("id", 0) if n in seen else 0
             if n not in seen or (
-                isinstance(run_id, int) and isinstance(seen_id, int) and run_id > seen_id
+                isinstance(run_id, int)
+                and isinstance(seen_id, int)
+                and run_id > seen_id
             ):
                 seen[n] = {
                     "id": run_id,

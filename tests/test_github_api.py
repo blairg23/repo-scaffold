@@ -2243,21 +2243,47 @@ def _actions_payload(sha: str = "abc123") -> dict:
     return {
         "total_count": 3,
         "workflow_runs": [
-            {"id": 10, "name": "CI", "head_sha": sha, "status": "completed",
-             "conclusion": "failure", "html_url": "https://x/runs/10"},
-            {"id": 11, "name": "CI", "head_sha": sha, "status": "completed",
-             "conclusion": "success", "html_url": "https://x/runs/11"},
-            {"id": 12, "name": "Lint", "head_sha": sha, "status": "in_progress",
-             "conclusion": None, "html_url": "https://x/runs/12"},
-            {"id": 13, "name": "Other", "head_sha": "zzz", "status": "completed",
-             "conclusion": "failure", "html_url": "https://x/runs/13"},
+            {
+                "id": 10,
+                "name": "CI",
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "failure",
+                "html_url": "https://x/runs/10",
+            },
+            {
+                "id": 11,
+                "name": "CI",
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://x/runs/11",
+            },
+            {
+                "id": 12,
+                "name": "Lint",
+                "head_sha": sha,
+                "status": "in_progress",
+                "conclusion": None,
+                "html_url": "https://x/runs/12",
+            },
+            {
+                "id": 13,
+                "name": "Other",
+                "head_sha": "zzz",
+                "status": "completed",
+                "conclusion": "failure",
+                "html_url": "https://x/runs/13",
+            },
         ],
     }
 
 
 def test_pr_checks_403_falls_back_to_actions_runs(capsys) -> None:
     pr_data = {"head": {"sha": "abc123"}}
-    forbidden = json.dumps({"message": "Resource not accessible by personal access token"})
+    forbidden = json.dumps(
+        {"message": "Resource not accessible by personal access token"}
+    )
     with patch(
         "urllib.request.urlopen",
         side_effect=[
@@ -2280,12 +2306,18 @@ def test_pr_checks_403_falls_back_to_actions_runs(capsys) -> None:
 
 def test_pr_checks_with_checks_read_does_not_fall_back(capsys) -> None:
     pr_data = {"head": {"sha": "abc123"}}
-    runs_payload = {"total_count": 1, "check_runs": [
-        {"id": 1, "name": "CI", "status": "completed", "conclusion": "success"}]}
+    runs_payload = {
+        "total_count": 1,
+        "check_runs": [
+            {"id": 1, "name": "CI", "status": "completed", "conclusion": "success"}
+        ],
+    }
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)),
-                     _mock_resp(200, json.dumps(runs_payload))],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _mock_resp(200, json.dumps(runs_payload)),
+        ],
     ) as m:
         cp = github_api.pr_checks("owner/repo", 42, "tok")
     assert cp.returncode == 0
@@ -2308,8 +2340,11 @@ def test_pr_checks_fallback_error_is_returned() -> None:
     pr_data = {"head": {"sha": "abc123"}}
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)),
-                     _http_error(403, "{}"), _http_error(403, "{}")],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, "{}"),
+            _http_error(403, "{}"),
+        ],
     ):
         cp = github_api.pr_checks("owner/repo", 42, "tok")
     assert cp.returncode == 403
@@ -2317,12 +2352,24 @@ def test_pr_checks_fallback_error_is_returned() -> None:
 
 def test_pr_wait_uses_fallback() -> None:
     pr_data = {"head": {"sha": "abc123"}}
-    done = {"workflow_runs": [{"id": 1, "name": "CI", "head_sha": "abc123",
-                               "status": "completed", "conclusion": "success"}]}
+    done = {
+        "workflow_runs": [
+            {
+                "id": 1,
+                "name": "CI",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ]
+    }
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
-                     _mock_resp(200, json.dumps(done))],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, "{}"),
+            _mock_resp(200, json.dumps(done)),
+        ],
     ):
         cp = github_api.pr_wait("owner/repo", 42, "tok", interval=0, timeout=5)
     assert cp.returncode == 0
@@ -2331,16 +2378,39 @@ def test_pr_wait_uses_fallback() -> None:
 def test_pr_checks_fallback_reads_every_page() -> None:
     """Codex P2 on #426: a failing run on page 2 must not be hidden by 100 green runs."""
     pr_data = {"head": {"sha": "abc123"}}
-    page1 = {"total_count": 101, "workflow_runs": [
-        {"id": 1000 + i, "name": "check-sop", "head_sha": "abc123",
-         "status": "completed", "conclusion": "success"} for i in range(100)]}
-    page2 = {"total_count": 101, "workflow_runs": [
-        {"id": 5, "name": "CI", "head_sha": "abc123",
-         "status": "completed", "conclusion": "failure"}]}
+    page1 = {
+        "total_count": 101,
+        "workflow_runs": [
+            {
+                "id": 1000 + i,
+                "name": "check-sop",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for i in range(100)
+        ],
+    }
+    page2 = {
+        "total_count": 101,
+        "workflow_runs": [
+            {
+                "id": 5,
+                "name": "CI",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "failure",
+            }
+        ],
+    }
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
-                     _mock_resp(200, json.dumps(page1)), _mock_resp(200, json.dumps(page2))],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, "{}"),
+            _mock_resp(200, json.dumps(page1)),
+            _mock_resp(200, json.dumps(page2)),
+        ],
     ) as m:
         cp = github_api.pr_checks("owner/repo", 42, "tok")
     assert cp.returncode == 0
@@ -2351,16 +2421,39 @@ def test_pr_checks_fallback_reads_every_page() -> None:
 
 def test_pr_wait_fallback_fails_on_page_two_failure() -> None:
     pr_data = {"head": {"sha": "abc123"}}
-    page1 = {"total_count": 101, "workflow_runs": [
-        {"id": 1000 + i, "name": "check-sop", "head_sha": "abc123",
-         "status": "completed", "conclusion": "success"} for i in range(100)]}
-    page2 = {"total_count": 101, "workflow_runs": [
-        {"id": 5, "name": "CI", "head_sha": "abc123",
-         "status": "completed", "conclusion": "failure"}]}
+    page1 = {
+        "total_count": 101,
+        "workflow_runs": [
+            {
+                "id": 1000 + i,
+                "name": "check-sop",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for i in range(100)
+        ],
+    }
+    page2 = {
+        "total_count": 101,
+        "workflow_runs": [
+            {
+                "id": 5,
+                "name": "CI",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "failure",
+            }
+        ],
+    }
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"),
-                     _mock_resp(200, json.dumps(page1)), _mock_resp(200, json.dumps(page2))],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, "{}"),
+            _mock_resp(200, json.dumps(page1)),
+            _mock_resp(200, json.dumps(page2)),
+        ],
     ):
         cp = github_api.pr_wait("owner/repo", 42, "tok", interval=0, timeout=5)
     assert cp.returncode != 0
@@ -2368,13 +2461,29 @@ def test_pr_wait_fallback_fails_on_page_two_failure() -> None:
 
 def test_pr_checks_fallback_fails_closed_past_page_cap() -> None:
     pr_data = {"head": {"sha": "abc123"}}
-    full = {"total_count": 99999, "workflow_runs": [
-        {"id": i, "name": "check-sop", "head_sha": "abc123",
-         "status": "completed", "conclusion": "success"} for i in range(100)]}
-    pages = [_mock_resp(200, json.dumps(full)) for _ in range(github_api._MAX_RUN_PAGES)]
+    full = {
+        "total_count": 99999,
+        "workflow_runs": [
+            {
+                "id": i,
+                "name": "check-sop",
+                "head_sha": "abc123",
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for i in range(100)
+        ],
+    }
+    pages = [
+        _mock_resp(200, json.dumps(full)) for _ in range(github_api._MAX_RUN_PAGES)
+    ]
     with patch(
         "urllib.request.urlopen",
-        side_effect=[_mock_resp(200, json.dumps(pr_data)), _http_error(403, "{}"), *pages],
+        side_effect=[
+            _mock_resp(200, json.dumps(pr_data)),
+            _http_error(403, "{}"),
+            *pages,
+        ],
     ):
         cp = github_api.pr_checks("owner/repo", 42, "tok")
     assert cp.returncode != 0
