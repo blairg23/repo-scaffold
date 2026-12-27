@@ -11,6 +11,8 @@ Where rs looks for the script (always an absolute path):
 
 The merger names their OWN bot's Discord token variable in
 $RS_ROOK_AUDIT_DISCORD_VAR. rs never picks one: unset means refuse.
+rs always passes the PR being merged (--pr owner/repo#N): every rs merge depends on
+rook-approved (#417), so that PR's head is audited however old it is.
 
 Fail closed: anything but exit 0 refuses (1 = flagged, 2 = could not check,
 timeout, missing script, unset variable, OS error). Like the merge hold, this is
@@ -31,7 +33,6 @@ from .merge_hold import DEFAULT_AGENTS_ROOT, ROOT_ENV
 
 SCRIPT_ENV = "RS_ROOK_AUDIT_SCRIPT"
 DISCORD_VAR_ENV = "RS_ROOK_AUDIT_DISCORD_VAR"
-ROOK_USER_ENV = "RS_ROOK_DISCORD_USER"
 ROOK_DISCORD_USER = "1562871315109773412"  # Rowan Rook's Discord account (ledger author)
 SCRIPT_RELPATH = Path("shared") / "scripts" / "rook-check-audit.py"
 TIMEOUT_S = 300
@@ -65,6 +66,8 @@ def script_path(env: Mapping[str, str]) -> tuple[Path | None, str | None]:
 
 
 def run_audit_gate(
+    repo: str,
+    pr_number: int,
     env: Mapping[str, str] | None = None,
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> AuditGate:
@@ -79,8 +82,11 @@ def run_audit_gate(
             "(e.g. WARD_DISCORD_BOT_TOKEN); rs never picks one"))
     if not _VAR_RE.match(var):
         return AuditGate(False, f"${DISCORD_VAR_ENV} is not an env var name: {var!r}")
-    rook = (env.get(ROOK_USER_ENV) or "").strip() or ROOK_DISCORD_USER
-    cmd = [sys.executable, "-I", str(path), "--rook-user", rook, "--gate", "--discord-token-var", var]
+    # Every rs merge needs rook-approved (#417; no repo can opt out), so the PR being
+    # merged is always audited at its head, however old (Rook's review on #448).
+    # The ledger author is fixed: no override (Rook's review on #448).
+    cmd = [sys.executable, "-I", str(path), "--rook-user", ROOK_DISCORD_USER, "--gate",
+           "--discord-token-var", var, "--pr", f"{repo}#{int(pr_number)}"]
     try:
         cp = run(cmd, capture_output=True, text=True, timeout=TIMEOUT_S, env=dict(env))
     except subprocess.TimeoutExpired:
