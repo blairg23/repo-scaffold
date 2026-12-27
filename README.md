@@ -426,6 +426,22 @@ poetry run repo-scaffold branch rename --repo OWNER/REPO --name BRANCH --new-nam
 
 ---
 
+### `app show`
+
+Read-only view of a GitHub App's own id, owner, permissions and events (#444).
+
+```bash
+poetry run repo-scaffold app show --slug SLUG --token-owner OWNER [--expect-id N] [--json]
+```
+
+- calls `GET /apps/{slug}`, which works with a fine-grained PAT and needs no permission
+  ([docs](https://docs.github.com/en/rest/apps/apps#get-an-app), checked 2026-12-27)
+- the token is the owner's (`GH_TOKEN`, then `GITHUB_TOKEN_<OWNER>`); no token = exit 2
+- `--expect-id` exits 1 unless the slug resolves to that App id (renamed or lookalike slug)
+- output is trimmed to id, slug, name, owner, url, permissions, events; errors are one
+  line with the token scrubbed, exit 1
+- shows what the App requests, not what one installation granted (that needs an App token)
+
 ### `repo clone` / `repo pull`
 
 Clone a GitHub repo, or fast-forward an existing checkout, without any credential prompt.

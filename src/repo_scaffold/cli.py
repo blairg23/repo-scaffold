@@ -873,7 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(
         dest="mode",
-        metavar="{create,delete,init,apply,check,repo,sync,project,import,issue,pr,branch,label,auth,workspace}",
+        metavar="{create,delete,init,apply,check,repo,sync,project,import,issue,pr,branch,label,app,auth,workspace}",
         required=True,
     )
 
@@ -2303,6 +2303,28 @@ def build_parser() -> argparse.ArgumentParser:
     branch_rename_cmd.add_argument("--name", required=True, help="Current branch name")
     branch_rename_cmd.add_argument("--new-name", required=True, help="New branch name")
 
+    app_cmd = subparsers.add_parser(
+        "app", help="Read-only views of GitHub Apps (permissions, events)"
+    )
+    app_sub = app_cmd.add_subparsers(dest="app_command", required=True)
+    app_show_cmd = app_sub.add_parser(
+        "show",
+        help="Show a GitHub App's id, owner, permissions and events (read-only)",
+    )
+    app_show_cmd.add_argument("--slug", required=True, help="App slug, e.g. my-app")
+    app_show_cmd.add_argument(
+        "--token-owner",
+        required=True,
+        help="Owner whose token to use (GH_TOKEN, then GITHUB_TOKEN_<OWNER>)",
+    )
+    app_show_cmd.add_argument(
+        "--expect-id",
+        type=int,
+        default=None,
+        help="Fail (exit 1) unless the slug resolves to this App id",
+    )
+    app_show_cmd.add_argument("--json", action="store_true")
+
     label_cmd = subparsers.add_parser("label", help="Manage repository labels")
     label_sub = label_cmd.add_subparsers(
         dest="label_command",
@@ -2487,6 +2509,7 @@ def _normalize_argv(argv: list[str] | None) -> list[str]:
         "repo",
         "sync",
         "docker",
+        "app",
     }:
         return raw
     # Backward-compatible behavior: previous root command maps to init.
@@ -4794,6 +4817,24 @@ def main(argv: list[str] | None = None) -> int:
             print("have closed instead of following the rename. See branch_rename()'s")
             print("docstring for details.")
             return 0
+
+    if ns.mode == "app":
+        import json as _json
+
+        from .app_ops import app_show, format_text
+
+        token = _token_for_target_repo(f"{ns.token_owner}/_")
+        if token is None:
+            return 2
+        cp = app_show(ns.slug, token, expect_id=ns.expect_id)
+        if cp.returncode != 0:
+            print(f"error: {cp.stderr}", file=sys.stderr)
+            return 2 if cp.returncode == 2 else 1
+        if ns.json:
+            print(cp.stdout)
+        else:
+            print(format_text(_json.loads(cp.stdout)))
+        return 0
 
     if ns.mode == "label":
         import json as _json

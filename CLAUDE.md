@@ -234,6 +234,10 @@ poetry run repo-scaffold auth configure [--path PATH]
 poetry run repo-scaffold repo clone --repo OWNER/REPO --path DIR [--branch BRANCH]
 poetry run repo-scaffold repo pull --path DIR
 
+# Show a GitHub App's own permissions and events (read-only, owner's PAT, #444).
+# --expect-id fails unless the slug is that App id.
+poetry run repo-scaffold app show --slug SLUG --token-owner OWNER [--expect-id N] [--json]
+
 # Archive a repo (read-only; reversible via the GitHub UI). Prompts for confirmation
 # unless --yes is passed; refuses in a non-interactive shell without --yes.
 poetry run repo-scaffold repo archive --repo OWNER/REPO [--yes]
