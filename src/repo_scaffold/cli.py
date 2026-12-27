@@ -2620,6 +2620,12 @@ def main(argv: list[str] | None = None) -> int:
     _CURRENT_ARGV = list(argv) if argv is not None else sys.argv[1:]
     _seed_env_for_parsed_mode(ns)
 
+    from .readonly_guard import enforce as _enforce_read_only
+
+    refused = _enforce_read_only(ns)
+    if refused is not None:
+        return refused
+
     if ns.mode == "create":
         repo_name_hint = (
             _repo_name_from_repo_ref(ns.repo)
