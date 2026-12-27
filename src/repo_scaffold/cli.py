@@ -117,6 +117,7 @@ from .github_api import http_error_reason as github_http_error_reason
 from .merge_gate import evaluate_ci, evaluate_sop, parse_json_list
 from .merge_hold import active_merge_hold
 from .merge_hold import refusal_message as merge_hold_refusal
+from .rook_audit_gate import run_audit_gate
 from .approval_ops import (
     CONFIG_ERROR,
     ApprovalResult,
@@ -4547,6 +4548,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"merge {sop.line('check-sop')}", file=sys.stderr)
                 return 1
             print(sop.line("check-sop"))
+            # #446: last step before the merge, so the audit sees the freshest checks.
+            audit = run_audit_gate()
+            if not audit.ok:
+                print(audit.line(), file=sys.stderr)
+                return 1
+            print(audit.line())
             cp = pr_merge(
                 target_repo,
                 ns.pr_number,
