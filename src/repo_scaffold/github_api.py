@@ -38,6 +38,62 @@ def _err(stderr: str, returncode: int = 1) -> subprocess.CompletedProcess[str]:
 
 
 # ---------------------------------------------------------------------------
+# Check-runs read token (#440)
+# ---------------------------------------------------------------------------
+
+# Fine-grained PATs can't read check runs on private repos (only GitHub App
+# tokens can). For these owners, check-run reads use a short-lived, read-only
+# App token from this variable, and nothing else ever uses it. Every other
+# call (PR head, contents, merge) stays on the normal token.
+CHECKS_READ_TOKEN_ENV = "GITHUB_TOKEN_CHECKS_READ"
+CHECKS_READ_TOKEN_OWNERS = frozenset({"enkithoth"})
+
+
+def uses_checks_read_token(repo: str) -> bool:
+    return repo.partition("/")[0].strip().casefold() in CHECKS_READ_TOKEN_OWNERS
+
+
+def _checks_token_for(repo: str, token: str) -> str:
+    """Token for a follow-up checks read (e.g. annotations) after checks_rest ran."""
+    if not uses_checks_read_token(repo):
+        return token
+    return os.environ.get(CHECKS_READ_TOKEN_ENV, "").strip() or token
+
+
+def checks_rest(
+    repo: str, endpoint: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """GET a check-runs endpoint for `repo` with the right token.
+
+    For owners in CHECKS_READ_TOKEN_OWNERS: a missing token is an error (no
+    fallback to the normal token), and a 401/403 names the variable so the
+    caller's refusal says what to fix. Other owners use `token` unchanged.
+    """
+    if not uses_checks_read_token(repo):
+        return rest("GET", endpoint, token)
+    checks_token = os.environ.get(CHECKS_READ_TOKEN_ENV, "").strip()
+    if not checks_token:
+        return _err(
+            f"{CHECKS_READ_TOKEN_ENV} is not set; it is required to read check "
+            f"runs on {repo.partition('/')[0]} repos"
+        )
+    cp = rest("GET", endpoint, checks_token)
+    if cp.returncode in (401, 403):
+        why = {
+            401: "rejected (expired or revoked?)",
+            403: "refused (not installed on this repo?)",
+        }[cp.returncode]
+        return _err(
+            f"{CHECKS_READ_TOKEN_ENV} was {why}: "
+            + http_error_reason(cp, "no detail").removeprefix(
+                f"HTTP {cp.returncode}: "
+            ),
+            returncode=cp.returncode,
+        )
+    return cp
+
+
+# ---------------------------------------------------------------------------
 # Token resolution
 # ---------------------------------------------------------------------------
 
@@ -1969,8 +2025,10 @@ def pr_checks(
         sha = json.loads(cp.stdout)["head"]["sha"]
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
-    cp2 = rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
-    if cp2.returncode == 403:
+    cp2 = checks_rest(
+        repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
+    )
+    if cp2.returncode == 403 and not uses_checks_read_token(repo):
         # Fine-grained tokens without Checks:read get 403 here but can still read
         # Actions runs (RS#425). App check runs (e.g. rook-approved) are not in that view.
         print(
@@ -1984,6 +2042,13 @@ def pr_checks(
     try:
         payload = json.loads(cp2.stdout)
         items = payload.get("check_runs", []) if isinstance(payload, dict) else payload
+        total = payload.get("total_count") if isinstance(payload, dict) else None
+        if isinstance(total, int) and total > len(items):
+            # One page only: refuse rather than judge a partial list (Rook, #439).
+            return _err(
+                f"{total} check runs at {sha[:12]}, more than one page of "
+                f"{len(items)}; can't confirm every check's latest run."
+            )
         # Deduplicate by name, keeping latest by id
         seen: dict[str, dict[str, object]] = {}
         for run in items:
@@ -2147,7 +2212,9 @@ def pr_annotations(
         sha = json.loads(cp.stdout)["head"]["sha"]
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
-    cp2 = rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
+    cp2 = checks_rest(
+        repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
+    )
     if cp2.returncode != 0:
         return cp2
     try:
@@ -2169,7 +2236,8 @@ def pr_annotations(
     for run in seen.values():
         run_id = run.get("id")
         cp3 = rest_paginated(
-            f"/repos/{repo}/check-runs/{run_id}/annotations?per_page=100", token
+            f"/repos/{repo}/check-runs/{run_id}/annotations?per_page=100",
+            _checks_token_for(repo, token),
         )
         if cp3.returncode != 0:
             continue
