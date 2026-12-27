@@ -318,6 +318,17 @@ An incomplete run refuses. Pass `--sha` to pin the SHA you reviewed or will inst
 head refuses with `head moved`. `pr merge` runs the same check first (`merge refused: ...` on
 failure) and sends `sha=<verified head>` so GitHub rejects the merge (409) if the head moves.
 
+**CI and review-thread gate (#434).** After the approval check, `pr merge` also refuses unless,
+at that same verified head SHA:
+1. **CI is green.** The latest run of every check (except `rook-approved`, checked above) is
+   completed with success, skipped or neutral. Refuses if any run is red or unfinished, if no CI
+   ran at all, or if the check list is longer than one page (it never judges a partial list).
+2. **`pr check-sop` is clean.** Every review thread is replied ("Fixed in <hash>. ..."),
+   resolved and +1'd.
+Any of this data being unreadable refuses (fail closed). Order: merge hold, approval, CI,
+check-sop, then the SHA-pinned merge. This only binds merges made through rs; on a private
+repo whose plan has no rulesets (see `check rules` UNPROTECTED) the GitHub UI can still merge.
+
 **Merge hold (#428).** `pr merge` also refuses while a merge-hold file exists, and it checks
 this before the approval gate. rs uses the first of these as an absolute path, never relative
 to the cwd:
@@ -431,10 +442,14 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK
 #   DRIFT <check>: <detail>   verified drift
-#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (403, e.g.
-#                     rulesets on a private personal repo without GitHub Pro; an unexpected
-#                     404; a network error; a bad response). Never reported as PASS.
-# Exit codes: 0 all checks pass, 1 drift found, 3 at least one check could not be verified.
+#   FAIL <check>: UNPROTECTED: ...   GitHub's plan refuses rulesets/branch protection on this
+#                     private repo ("Upgrade to GitHub Pro/Team" 403 on listing rulesets), so
+#                     nothing gates merges. Counts as drift: exit 1, not 3 (#434). The legacy
+#                     branch-protection read then prints SKIP instead of a second error.
+#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (any other 403,
+#                     e.g. a token scope; an unexpected 404; a network error; a bad
+#                     response; a ruleset detail read failing after a good list). Never PASS.
+# Exit codes: 0 all checks pass, 1 drift or UNPROTECTED found, 3 at least one check could not be verified.
 # 3 outranks 1: any UNKNOWN exits 3 even when drift was also found, so CI never treats a
 # partly unread repo as clean. Treat exit 3 as "fix access or check by hand", not as drift.
 

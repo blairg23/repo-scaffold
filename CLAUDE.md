@@ -70,7 +70,7 @@ poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRAN
 poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); on `enkithoth/*` it reads checks with `GITHUB_TOKEN_CHECKS_READ` and refuses if that is missing or expired (#440); fails closed
-poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless `pr verify-approval` passes on the current head, then pins the merge to that SHA (#417)
+poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless, at the current head: `pr verify-approval` passes (#417), CI is green (every latest check completed success/skipped/neutral; no CI or >1 page refuses) and `pr check-sop` is clean (#434); then pins the merge to that SHA. Fails closed
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]  # also `pr wait`; on 403 (no Checks: Read) falls back to Actions runs only -- app checks like rook-approved are NOT covered, so still run `pr verify-approval` (#425). On `enkithoth/*` check runs are read with `GITHUB_TOKEN_CHECKS_READ` and there is no fallback: missing/expired refuses (#440)
 poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
@@ -124,10 +124,14 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK
 #   DRIFT <check>: <detail>   verified drift
-#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (403, e.g.
-#                     rulesets on a private personal repo without GitHub Pro; an unexpected
-#                     404; a network error; a bad response). Never reported as PASS.
-# Exit codes: 0 all checks pass, 1 drift found, 3 at least one check could not be verified.
+#   FAIL <check>: UNPROTECTED: ...   GitHub's plan refuses rulesets/branch protection on this
+#                     private repo ("Upgrade to GitHub Pro/Team" 403 on listing rulesets), so
+#                     nothing gates merges. Counts as drift: exit 1, not 3 (#434). The legacy
+#                     branch-protection read then prints SKIP instead of a second error.
+#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (any other 403,
+#                     e.g. a token scope; an unexpected 404; a network error; a bad
+#                     response; a ruleset detail read failing after a good list). Never PASS.
+# Exit codes: 0 all checks pass, 1 drift or UNPROTECTED found, 3 at least one check could not be verified.
 # 3 outranks 1: any UNKNOWN exits 3 even when drift was also found, so CI never treats a
 # partly unread repo as clean. Treat exit 3 as "fix access or check by hand", not as drift.
 
@@ -433,6 +437,8 @@ Do not use `workspace` commands -- they are obsolete.
   While the merge-hold file exists (`$RS_MERGE_HOLD_FILE`, else `$AGENTS_ROOT/shared/MERGE-HOLD`,
   else the default agents checkout's `shared/MERGE-HOLD`; #428), `pr merge` refuses for
   everyone. It fails closed if the file can't be checked. Delete the file to lift the hold. See AGENTS.md.
+  After the hold, `pr merge` refuses unless rook-approved, green CI and a clean `pr check-sop`
+  all hold at the same head SHA (#417, #434). See AGENTS.md.
 - **Fix CI and review comments immediately.** Push the fix, don't ask.
 - **Never run `docker` or `workspace` commands from inside a container.**
   You are already in the right place. Just work.
