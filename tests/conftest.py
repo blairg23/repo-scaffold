@@ -94,5 +94,6 @@ def _clean_rook_audit(monkeypatch: pytest.MonkeyPatch) -> None:
     from repo_scaffold.rook_audit_gate import AuditGate
 
     monkeypatch.setattr(
-        "repo_scaffold.cli.run_audit_gate", lambda: AuditGate(True, "stub clean")
+        "repo_scaffold.cli.run_audit_gate",
+        lambda repo, pr_number: AuditGate(True, "stub clean"),
     )

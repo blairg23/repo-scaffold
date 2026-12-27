@@ -4549,7 +4549,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(sop.line("check-sop"))
             # #446: last step before the merge, so the audit sees the freshest checks.
-            audit = run_audit_gate()
+            audit = run_audit_gate(target_repo, ns.pr_number)
             if not audit.ok:
                 print(audit.line(), file=sys.stderr)
                 return 1
