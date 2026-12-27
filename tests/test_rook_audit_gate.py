@@ -15,9 +15,12 @@ from test_merge_gate import _merge_fake, _puts, _stub
 from test_verify_approval import PR, REPO, _merge, cli_env  # noqa: F401  (cli_env is a fixture)
 
 
+REL = Path("shared") / "scripts" / "rook-check-audit.py"
+
+
 def _root(tmp_path: Path, body: str | None = "print('rook-gate: OK, 0 checks')") -> Path:
     root = tmp_path / "agents"
-    script = root / "shared" / "scripts" / "rook-check-audit.py"
+    script = root / REL
     script.parent.mkdir(parents=True)
     if body is not None:
         script.write_text(body)
@@ -25,7 +28,7 @@ def _root(tmp_path: Path, body: str | None = "print('rook-gate: OK, 0 checks')")
 
 
 def _env(root: Path, **extra: str) -> dict[str, str]:
-    return {"AGENTS_ROOT": str(root), "RS_ROOK_AUDIT_DISCORD_VAR": "WARD_DISCORD_BOT_TOKEN", **extra}
+    return {"RS_ROOK_AUDIT_SCRIPT": str(root / REL), "RS_ROOK_AUDIT_DISCORD_VAR": "WARD_DISCORD_BOT_TOKEN", **extra}
 
 
 def test_exit_0_passes_and_command_is_exact(tmp_path: Path) -> None:
@@ -38,8 +41,8 @@ def test_exit_0_passes_and_command_is_exact(tmp_path: Path) -> None:
         return subprocess.CompletedProcess(cmd, 0, "rook-gate: OK, 3 checks\n", "")
 
     res = g.run_audit_gate("o/r", 7, _env(root), run=run)
-    assert res.ok and res.detail == "rook-gate: OK, 3 checks"
-    assert seen == [[sys.executable, "-I", str(root / g.SCRIPT_RELPATH), "--rook-user",
+    assert res.ok and res.detail == f"rook-gate: OK, 3 checks (script {root / REL})"
+    assert seen == [[sys.executable, "-I", str(root / REL), "--rook-user",
                      g.ROOK_DISCORD_USER, "--gate", "--discord-token-var", "WARD_DISCORD_BOT_TOKEN",
                      "--pr", "o/r#7"]]
 
@@ -70,7 +73,17 @@ def test_oserror_refuses(tmp_path: Path) -> None:
 
 def test_missing_script_refuses(tmp_path: Path) -> None:
     res = g.run_audit_gate("o/r", 7, _env(_root(tmp_path, body=None)), run=lambda *a, **k: pytest.fail("ran"))
-    assert not res.ok and "not found" in res.detail
+    assert not res.ok and "is not a file" in res.detail
+
+
+def test_unset_script_refuses_no_default_location(tmp_path: Path) -> None:
+    # The shared Dropbox tree is never a fallback: it lags main and every bot can edit it.
+    root = _root(tmp_path)
+    env = _env(root)
+    del env["RS_ROOK_AUDIT_SCRIPT"]
+    env["AGENTS_ROOT"] = str(root)
+    res = g.run_audit_gate("o/r", 7, env, run=lambda *a, **k: pytest.fail("ran"))
+    assert not res.ok and "RS_ROOK_AUDIT_SCRIPT is not set" in res.detail
 
 
 @pytest.mark.parametrize("var", ["", "  ", "lower_case", "X; rm -rf /", "$TOKEN"])
@@ -90,7 +103,7 @@ def test_real_subprocess_exit_codes(tmp_path: Path) -> None:
     assert g.run_audit_gate("o/r", 7, _env(ok)).ok
     bad = _root(tmp_path / "b", "import sys; print('rook-gate: BLOCK, could not check'); sys.exit(2)")
     res = g.run_audit_gate("o/r", 7, _env(bad))
-    assert not res.ok and res.detail == "exit 2: rook-gate: BLOCK, could not check"
+    assert not res.ok and res.detail == f"exit 2: rook-gate: BLOCK, could not check (script {bad / REL})"
 
 
 # --- rs pr merge wiring -------------------------------------------------------------
@@ -139,4 +152,4 @@ def test_rook_user_override_is_gone(tmp_path: Path) -> None:
 def test_real_script_receives_the_pr(tmp_path: Path) -> None:
     root = _root(tmp_path, "import sys; a=sys.argv; print('pr=' + a[a.index('--pr') + 1])")
     res = g.run_audit_gate("enkithoth/agents", 185, _env(root))
-    assert res.ok and res.detail == "pr=enkithoth/agents#185"
+    assert res.ok and res.detail.startswith("pr=enkithoth/agents#185 (script ")
