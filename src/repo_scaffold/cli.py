@@ -2026,6 +2026,16 @@ def build_parser() -> argparse.ArgumentParser:
     pr_view_cmd.add_argument("--pr-number", type=int, required=True)
     pr_view_cmd.add_argument("--json", action="store_true", dest="json_output")
 
+    pr_files_cmd = pr_sub.add_parser(
+        "files",
+        help="List the files a PR changes, with renames (read-only, #433)",
+    )
+    pr_files_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    pr_files_cmd.add_argument("--pr-number", type=int, required=True)
+    pr_files_cmd.add_argument("--json", action="store_true", dest="json_output")
+
     pr_comment_cmd = pr_sub.add_parser("comment", help="Post a review comment on a PR")
     pr_comment_cmd.add_argument("--repo", required=True)
     pr_comment_cmd.add_argument("--pr-number", type=int, required=True)
@@ -4383,6 +4393,23 @@ def main(argv: list[str] | None = None) -> int:
         token = _token_for_target_repo(target_repo)
         if token is None:
             return 2
+
+        if ns.pr_command == "files":
+            from .actions_ops import pr_files
+
+            cp = pr_files(target_repo, ns.pr_number, token)
+            if cp.returncode != 0:
+                print(cp.stderr or "Failed listing PR files.", file=sys.stderr)
+                return 2 if cp.returncode == 2 else 1
+            if ns.json_output:
+                print(cp.stdout)
+                return 0
+            out = _json.loads(cp.stdout)
+            print(f"PR #{out['number']} @ {str(out['head_sha'])[:7]}: {out['changed_files']} files")
+            for f in out["files"]:
+                prev = f" (from {f['previous_filename']})" if f.get("previous_filename") else ""
+                print(f"  {f.get('status')}  {f.get('filename')}{prev}")
+            return 0
 
         if ns.pr_command == "list":
             cp = pr_list(target_repo, token)

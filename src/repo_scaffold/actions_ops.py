@@ -6,6 +6,8 @@ Two reads, both usable with a fine-grained token that has "Actions: read":
   filtered by branch / event / status.
 * ``artifact_download``: one named artifact of one run, downloaded and
   extracted safely.
+* ``pr_files``: the files a PR changes (``rs pr files``), with renames, checked
+  against the PR's own ``changed_files`` count so a cut-off list is an error.
 
 Every error string is scrubbed of the token before it leaves this module, and
 the artifact zip is fetched in two hops so the Authorization header never goes
@@ -274,3 +276,59 @@ def artifact_download(
         "files": files,
     }
     return _ok(json.dumps(out))
+
+
+_FILE_FIELDS = ("filename", "previous_filename", "status", "sha")
+MAX_FILE_PAGES = 30  # GitHub lists at most 3000 files per PR
+
+
+def pr_files(repo: str, number: int, token: str) -> subprocess.CompletedProcess[str]:
+    """Files changed by one PR, trimmed to name / previous name / status / blob sha.
+
+    Fails (never a partial list) if any page errors or if the total differs from
+    the PR's ``changed_files``. A head push between the two reads shows up as a
+    mismatch; callers retry later.
+    """
+    if number < 1:
+        return _fail("--pr-number must be >= 1", token, 2)
+    n = int(number)
+    pr, err, rc = _get_json(f"/repos/{repo}/pulls/{n}", token)
+    if err:
+        return _fail(err, token, rc)
+    if not isinstance(pr, dict) or not isinstance(pr.get("changed_files"), int):
+        return _fail(f"PR #{n}: unexpected response", token)
+    files: list[dict[str, object]] = []
+    page = 1
+    while True:
+        if page > MAX_FILE_PAGES:
+            return _fail(f"PR #{n}: more than {MAX_FILE_PAGES} pages of files", token)
+        data, err, rc = _get_json(
+            f"/repos/{repo}/pulls/{n}/files?per_page=100&page={page}", token
+        )
+        if err:
+            return _fail(err, token, rc)
+        if not isinstance(data, list):
+            return _fail(f"PR #{n}: file list is not a list", token)
+        for f in data:
+            files.append({k: f.get(k) for k in _FILE_FIELDS if f.get(k) is not None})
+        if len(data) < 100:
+            break
+        page += 1
+    if len(files) != pr["changed_files"]:
+        return _fail(
+            f"PR #{n}: got {len(files)} files, GitHub says {pr['changed_files']}"
+            " (list cut off or head moved; retry)",
+            token,
+        )
+    head = pr.get("head") or {}
+    return _ok(
+        json.dumps(
+            {
+                "number": n,
+                "state": pr.get("state"),
+                "head_sha": head.get("sha"),
+                "changed_files": pr["changed_files"],
+                "files": files,
+            }
+        )
+    )

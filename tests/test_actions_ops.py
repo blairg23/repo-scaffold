@@ -251,3 +251,75 @@ def test_cli_runs_json_and_error_exit(fake_rest, monkeypatch, capsys) -> None:
     err = capsys.readouterr()
     assert rc == 1
     assert TOKEN not in err.err and TOKEN not in err.out
+
+
+# ---------------------------------------------------------------- pr files
+
+PRV = f"/repos/{REPO}/pulls/7"
+FILES = f"/repos/{REPO}/pulls/7/files?per_page=100&page="
+
+
+def _pr(changed: int) -> dict:
+    return {"number": 7, "state": "open", "changed_files": changed, "head": {"sha": "a" * 40}}
+
+
+def _f(name: str, **extra: Any) -> dict:
+    return {"filename": name, "status": "modified", "sha": "b" * 40, "patch": "@@ secret diff", **extra}
+
+
+def test_pr_files_lists_renames_and_trims(fake_rest) -> None:
+    table, _ = fake_rest
+    table[FILES + "1"] = _cp(
+        [_f("a.py"), _f(".github/workflows/x.yml", status="renamed", previous_filename=".github/workflows/rook-check-export.yml")]
+    )
+    table[PRV] = _cp(_pr(2))
+    cp = ops.pr_files(REPO, 7, TOKEN)
+    assert cp.returncode == 0, cp.stderr
+    out = json.loads(cp.stdout)
+    assert out["head_sha"] == "a" * 40 and out["changed_files"] == 2
+    assert out["files"][1]["previous_filename"] == ".github/workflows/rook-check-export.yml"
+    assert "patch" not in out["files"][0]
+
+
+def test_pr_files_pages_through(fake_rest) -> None:
+    table, calls = fake_rest
+    table[FILES + "1"] = _cp([_f(f"f{i}") for i in range(100)])
+    table[FILES + "2"] = _cp([_f("last")])
+    table[PRV] = _cp(_pr(101))
+    cp = ops.pr_files(REPO, 7, TOKEN)
+    assert cp.returncode == 0, cp.stderr
+    assert len(json.loads(cp.stdout)["files"]) == 101
+
+
+def test_pr_files_count_mismatch_is_an_error(fake_rest) -> None:
+    table, _ = fake_rest
+    table[FILES + "1"] = _cp([_f("a.py")])
+    table[PRV] = _cp(_pr(2))
+    cp = ops.pr_files(REPO, 7, TOKEN)
+    assert cp.returncode != 0 and "GitHub says 2" in cp.stderr and cp.stdout == ""
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_pr_files_auth_errors_never_show_token(fake_rest, code) -> None:
+    table, _ = fake_rest
+    table[PRV] = _cp(rc=code, stderr=f'{{"message":"Bad credentials {TOKEN}"}}')
+    cp = ops.pr_files(REPO, 7, TOKEN)
+    assert cp.returncode == code
+    assert TOKEN not in cp.stderr and TOKEN not in cp.stdout
+
+
+def test_cli_pr_files_json_and_403(fake_rest, monkeypatch, capsys) -> None:
+    table, _ = fake_rest
+    monkeypatch.setattr("repo_scaffold.cli._token_for_target_repo", lambda r: TOKEN)
+    table[FILES + "1"] = _cp([_f("a.py")])
+    table[PRV] = _cp(_pr(1))
+    rc = main(["pr", "files", "--repo", REPO, "--pr-number", "7", "--json"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["files"][0]["filename"] == "a.py"
+
+    table.clear()
+    table[PRV] = _cp(rc=403, stderr=f"denied {TOKEN}")
+    rc = main(["pr", "files", "--repo", REPO, "--pr-number", "7"])
+    err = capsys.readouterr()
+    assert rc == 1
+    assert TOKEN not in err.err and TOKEN not in err.out
