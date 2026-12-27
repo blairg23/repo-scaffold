@@ -323,3 +323,16 @@ def test_cli_pr_files_json_and_403(fake_rest, monkeypatch, capsys) -> None:
     err = capsys.readouterr()
     assert rc == 1
     assert TOKEN not in err.err and TOKEN not in err.out
+
+
+def test_safe_extract_writes_nothing_when_a_later_member_escapes(tmp_path: Path) -> None:
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (dest / "link").symlink_to(outside, target_is_directory=True)
+    data = _zip({"a_first.txt": b"1", "link/evil.txt": b"2"})
+    files, err = ops.safe_extract(data, dest)
+    assert files is None and "outside destination" in err
+    assert not (dest / "a_first.txt").exists()
+    assert not (outside / "evil.txt").exists()

@@ -11,7 +11,9 @@ Two reads, both usable with a fine-grained token that has "Actions: read":
 
 Every error string is scrubbed of the token before it leaves this module, and
 the artifact zip is fetched in two hops so the Authorization header never goes
-to the blob-storage host GitHub redirects to.
+to the blob-storage host GitHub redirects to (the zip endpoint answers 302 with
+a short-lived URL: https://docs.github.com/en/rest/actions/artifacts#download-an-artifact,
+checked 2026-12-27).
 """
 
 from __future__ import annotations
@@ -86,8 +88,11 @@ def workflow_runs(
     """Return ``{"workflow": {...}, "runs": [...]}`` as JSON on stdout.
 
     ``workflow`` is a workflow file name (``audit.yml``) or numeric id.
-    A missing workflow is an error (exit code 404), never an empty list, so
-    callers can tell "deleted" from "no runs yet".
+    A missing workflow is an error, never an empty list: the returned
+    CompletedProcess carries the HTTP status (404) and the error text says
+    "Not Found", so callers can tell "deleted" from "no runs yet". The CLI
+    maps every non-usage failure (404, 403, network) to exit 1; read stderr
+    for the reason.
     """
     if limit < 1 or limit > 100:
         return _fail("--limit must be between 1 and 100", token, 2)
@@ -199,13 +204,20 @@ def safe_extract(data: bytes, dest: Path) -> tuple[list[str] | None, str | None]
         if total > MAX_EXTRACTED_BYTES:
             return None, "artifact expands past the size limit"
         plan.append((info, p))
+    # Resolve every target before writing anything, so a member that would
+    # land outside dest (e.g. through a symlink already in dest) refuses the
+    # whole artifact with nothing written. Callers should still pass a fresh,
+    # empty dest: it is not cleared first.
     dest = dest.resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
+    targets: list[tuple[zipfile.ZipInfo, PurePosixPath, Path]] = []
     for info, p in plan:
         target = (dest / Path(*p.parts)).resolve()
         if dest != target and dest not in target.parents:
             return None, f"refusing path outside destination: {info.filename!r}"
+        targets.append((info, p, target))
+    dest.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    for info, p, target in targets:
         if info.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             continue
