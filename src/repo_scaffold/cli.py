@@ -2303,6 +2303,32 @@ def build_parser() -> argparse.ArgumentParser:
     branch_rename_cmd.add_argument("--name", required=True, help="Current branch name")
     branch_rename_cmd.add_argument("--new-name", required=True, help="New branch name")
 
+    actions_cmd = subparsers.add_parser(
+        "actions", help="Read GitHub Actions workflow runs and artifacts (read-only)"
+    )
+    actions_sub = actions_cmd.add_subparsers(dest="actions_command", required=True)
+    actions_runs_cmd = actions_sub.add_parser(
+        "runs",
+        help="Show a workflow's state and its runs (filter by branch/event/status)",
+    )
+    actions_runs_cmd.add_argument("--repo", required=True)
+    actions_runs_cmd.add_argument(
+        "--workflow", required=True, help="Workflow file name (e.g. audit.yml) or id"
+    )
+    actions_runs_cmd.add_argument("--branch")
+    actions_runs_cmd.add_argument("--event", help="e.g. schedule, push, pull_request")
+    actions_runs_cmd.add_argument("--status", help="e.g. completed, success, failure")
+    actions_runs_cmd.add_argument("--limit", type=int, default=20)
+    actions_runs_cmd.add_argument("--json", action="store_true", dest="json_output")
+    actions_dl_cmd = actions_sub.add_parser(
+        "artifact-download",
+        help="Download one named artifact of one run and extract it safely",
+    )
+    actions_dl_cmd.add_argument("--repo", required=True)
+    actions_dl_cmd.add_argument("--run-id", required=True, type=int, dest="run_id")
+    actions_dl_cmd.add_argument("--name", required=True)
+    actions_dl_cmd.add_argument("--path", required=True, help="Destination directory")
+
     label_cmd = subparsers.add_parser("label", help="Manage repository labels")
     label_sub = label_cmd.add_subparsers(
         dest="label_command",
@@ -2478,6 +2504,7 @@ def _normalize_argv(argv: list[str] | None) -> list[str]:
         "delete",
         "import",
         "label",
+        "actions",
         "project",
         "issue",
         "pr",
@@ -4793,6 +4820,60 @@ def main(argv: list[str] | None = None) -> int:
             print("If a PR was open against this branch, check its state now -- it may")
             print("have closed instead of following the rename. See branch_rename()'s")
             print("docstring for details.")
+            return 0
+
+    if ns.mode == "actions":
+        import json as _json
+
+        from .actions_ops import artifact_download, workflow_runs
+
+        target_repo, repo_error = _resolve_repo_from_args_or_env(
+            repo=ns.repo, fallback_name=None
+        )
+        if repo_error:
+            print(repo_error, file=sys.stderr)
+            return 2
+        assert target_repo is not None
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
+
+        if ns.actions_command == "runs":
+            cp = workflow_runs(
+                target_repo,
+                ns.workflow,
+                token,
+                branch=ns.branch,
+                event=ns.event,
+                status=ns.status,
+                limit=ns.limit,
+            )
+            if cp.returncode != 0:
+                print(cp.stderr or "Failed listing workflow runs.", file=sys.stderr)
+                return 2 if cp.returncode == 2 else 1
+            if ns.json_output:
+                print(cp.stdout)
+                return 0
+            out = _json.loads(cp.stdout)
+            wf = out["workflow"]
+            print(f"{wf.get('path')}  state={wf.get('state')}")
+            if not out["runs"]:
+                print("  No runs found.")
+            for r in out["runs"]:
+                print(
+                    f"  {r.get('id')}  {r.get('created_at')}  {r.get('event')}"
+                    f"  {r.get('head_branch')}  {r.get('status')}/{r.get('conclusion')}"
+                )
+            return 0
+
+        if ns.actions_command == "artifact-download":
+            cp = artifact_download(
+                target_repo, ns.run_id, ns.name, Path(ns.path), token
+            )
+            if cp.returncode != 0:
+                print(cp.stderr or "Failed downloading artifact.", file=sys.stderr)
+                return 1
+            print(cp.stdout)
             return 0
 
     if ns.mode == "label":
