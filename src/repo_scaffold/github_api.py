@@ -2025,6 +2025,17 @@ def pr_checks(
         sha = json.loads(cp.stdout)["head"]["sha"]
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
+    return commit_checks(repo, sha, token)
+
+
+def commit_checks(
+    repo: str,
+    sha: str,
+    token: str,
+) -> subprocess.CompletedProcess[str]:
+    """Latest check run per name at one commit (Actions runs on a Checks 403,
+    except on enkithoth, where GITHUB_TOKEN_CHECKS_READ reads them and a 403
+    refuses, #440). More than one page refuses."""
     cp2 = checks_rest(
         repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
     )

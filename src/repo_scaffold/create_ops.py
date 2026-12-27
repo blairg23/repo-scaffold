@@ -48,6 +48,25 @@ class CouldNotVerifyError(RuntimeError):
     """A read a check depends on failed, so the check result is unknown (#382)."""
 
 
+# GitHub's answer when the plan has no rulesets/branch protection for a private repo
+# (free user/org). That is not "could not verify": main provably has no merge gate (#434).
+_PLAN_GATED_MARKERS = (
+    "upgrade to github pro or make this repository public",
+    "upgrade to github team",
+)
+UNPROTECTED_DETAIL = (
+    "UNPROTECTED: GitHub's plan refuses rulesets and branch protection on this "
+    "private repo, so nothing gates merges to the default branch "
+    "(needs GitHub Pro/Team or a public repo)"
+)
+
+
+def is_plan_gated_error(message: str) -> bool:
+    """True when a 403 says the plan lacks rulesets/branch protection (#434)."""
+    text = " ".join(str(message).split()).casefold()
+    return any(marker in text for marker in _PLAN_GATED_MARKERS)
+
+
 @dataclass(frozen=True)
 class TemplatesCheckSummary:
     repo: str
@@ -1470,6 +1489,17 @@ def _check_gate_ruleset(
     try:
         listed = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
     except RuntimeError as exc:
+        if is_plan_gated_error(str(exc)):
+            out(f"FAIL  {label}: {UNPROTECTED_DETAIL}")
+            return GateCheckSummary(
+                repo=repo,
+                branch=branch,
+                ruleset_name=name,
+                ruleset_id=None,
+                found=False,
+                drifts=(UNPROTECTED_DETAIL,),
+                unknowns=(),
+            )
         return _unknown(str(_rulesets_api_error(str(exc), "listing rulesets failed")))
     matches = [item for item in listed if item.get("name") == name]
     if not matches:
@@ -3514,8 +3544,11 @@ def _check_settings(
         _record_pass("merge settings")
 
     ruleset_label = "managed default-branch ruleset"
+    plan_gated = False
+    listed = False
     try:
         rulesets = _list_repo_rulesets(repo_dir=repo_dir, env=env, repo=repo)
+        listed = True
         detailed_rulesets: list[dict[str, object]] = []
         for ruleset in rulesets:
             # The list endpoint never includes bypass_actors, so a gate check
@@ -3538,7 +3571,15 @@ def _check_settings(
                     continue
             detailed_rulesets.append(ruleset)
     except RuntimeError as exc:
-        _record_unknown(ruleset_label, str(exc))
+        # Only the list call proves the plan refuses rulesets; a detail read
+        # failing after a good list is something else, so it stays UNKNOWN.
+        if not listed and is_plan_gated_error(str(exc)):
+            plan_gated = True
+            failed += 1
+            drifts.append(f"{ruleset_label}: {UNPROTECTED_DETAIL}")
+            out(f"FAIL  {ruleset_label}: {UNPROTECTED_DETAIL}")
+        else:
+            _record_unknown(ruleset_label, str(exc))
     else:
         managed = [
             item
@@ -3576,7 +3617,11 @@ def _check_settings(
             default_branch=default_branch,
         )
     except RuntimeError as exc:
-        _record_unknown("legacy branch protection", str(exc))
+        if plan_gated and is_plan_gated_error(str(exc)):
+            skipped += 1
+            out("SKIP  legacy branch protection (plan has none; see UNPROTECTED)")
+        else:
+            _record_unknown("legacy branch protection", str(exc))
     else:
         if legacy_protection_exists:
             failed += 1

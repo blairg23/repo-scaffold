@@ -86,6 +86,7 @@ from .github_api import (
     label_delete,
     label_list,
     COMMIT_STATUS_STATES,
+    commit_checks,
     commit_resolve_sha,
     commit_status_create,
     commit_status_endpoint,
@@ -113,6 +114,7 @@ from .github_api import (
     token_from_repo,
 )
 from .github_api import http_error_reason as github_http_error_reason
+from .merge_gate import evaluate_ci, evaluate_sop, parse_json_list
 from .merge_hold import active_merge_hold
 from .merge_hold import refusal_message as merge_hold_refusal
 from .approval_ops import (
@@ -4514,6 +4516,37 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"merge {approval.line()}", file=sys.stderr)
                 return 1
             print(approval.line())
+            # #434: CI green and every review thread SOP-complete, at the same head.
+            sha = approval.sha or ""
+            if not sha:
+                print(
+                    "merge refused: no head sha from the approval check",
+                    file=sys.stderr,
+                )
+                return 1
+            cp_ci = commit_checks(target_repo, sha, token)
+            runs = parse_json_list(cp_ci.stdout) if cp_ci.returncode == 0 else None
+            if runs is None:
+                reason = cp_ci.stderr.strip() or "could not read CI runs"
+                print(f"merge refused: CI: {reason}", file=sys.stderr)
+                return 1
+            ci = evaluate_ci(runs, sha)
+            if not ci.ok:
+                print(f"merge {ci.line('CI at ' + sha[:12])}", file=sys.stderr)
+                return 1
+            print(ci.line("CI at " + sha[:12]))
+            owner, _, repo_name = target_repo.partition("/")
+            cp_sop = pr_check_sop(owner, repo_name, ns.pr_number, token)
+            threads = parse_json_list(cp_sop.stdout) if cp_sop.returncode == 0 else None
+            if threads is None:
+                reason = cp_sop.stderr.strip() or "could not read review threads"
+                print(f"merge refused: check-sop: {reason}", file=sys.stderr)
+                return 1
+            sop = evaluate_sop(threads)
+            if not sop.ok:
+                print(f"merge {sop.line('check-sop')}", file=sys.stderr)
+                return 1
+            print(sop.line("check-sop"))
             cp = pr_merge(
                 target_repo,
                 ns.pr_number,
