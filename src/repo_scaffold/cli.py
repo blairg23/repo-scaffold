@@ -323,7 +323,7 @@ def _resolve_repo_from_args_or_env(
     )
 
 
-def _token_for_auth_path(auth_path: Path | None) -> str:
+def _token_for_auth_path(auth_path: Path | None, owner: str | None = None) -> str:
     """Resolve the token to install, preferring the target checkout's own .env.
 
     token_from_repo seeds itself from os.environ and applies a repo's .env only
@@ -332,14 +332,18 @@ def _token_for_auth_path(auth_path: Path | None) -> str:
     at. That would quietly write repo A's PAT into repo B's credential store.
     Read the target's .env directly first, and fall back to ambient resolution
     only when it has none.
+
+    ``owner`` makes the fallback check ``GH_TOKEN_<OWNER>`` /
+    ``GITHUB_TOKEN_<OWNER>`` too (RS#365); without it `repo clone` never saw
+    the per-owner token and cloned private repos unauthenticated (#442).
     """
     from .github_api import _load_env_file, resolve_token
 
     if auth_path is not None:
-        own = resolve_token(_load_env_file(auth_path / ".env"))
+        own = resolve_token(_load_env_file(auth_path / ".env"), owner=owner)
         if own:
             return own
-    return token_from_repo(auth_path or Path.cwd()) or ""
+    return token_from_repo(auth_path or Path.cwd(), owner=owner) or ""
 
 
 def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
@@ -358,27 +362,39 @@ def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
 
 def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
     """`repo clone` / `repo pull`: git over HTTPS with the token in memory only."""
-    from .clone_ops import repo_clone, repo_pull
+    from .clone_ops import NO_CREDENTIAL_MARKER, origin_owner, repo_clone, repo_pull
+    from .github_api import owner_of, owner_token_keys
 
     if ns.repo_command == "clone":
         repo = _normalize_owner_repo(ns.repo, allow_host_prefix=False)
         if repo is None:
             print("Error: --repo must be in owner/repo format.", file=sys.stderr)
             return 2
-        token = _token_for_auth_path(None) or None
+        owner = owner_of(repo)
+        token = _token_for_auth_path(None, owner=owner) or None
         cp = repo_clone(repo, Path(ns.path), token, branch=ns.branch)
     else:
         target = Path(ns.path).resolve()
-        token = _token_for_auth_path(target) or None
+        owner = origin_owner(target)
+        token = _token_for_auth_path(target, owner=owner) or None
         cp = repo_pull(target, token)
 
+    keys = owner_token_keys(owner)
+    var = keys[1] if keys else "GITHUB_TOKEN_<OWNER>"
     if token is None:
         print(
-            "Warning: no GH_TOKEN found; running unauthenticated (public repos only).",
+            f"Warning: no GitHub token for owner {owner or '(unknown)'} "
+            f"(set {var} or GH_TOKEN); running unauthenticated (public repos only).",
             file=sys.stderr,
         )
     if cp.returncode != 0:
         print(f"Error: {cp.stderr.strip()}", file=sys.stderr)
+        if token is None and NO_CREDENTIAL_MARKER in cp.stderr:
+            print(
+                f"Hint: GitHub asked for credentials and none were sent. The repo is "
+                f"private or does not exist; set {var} (or GH_TOKEN) and rerun.",
+                file=sys.stderr,
+            )
         return 1
     print(cp.stdout.strip())
     return 0

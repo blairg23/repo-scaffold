@@ -446,8 +446,13 @@ store the token:
 - the token travels as an `http.https://github.com/.extraheader` set through
   `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` environment variables: not in
   the process arguments, not in `.git/config`, not in the remote URL, not in a credentials file
-- the token is repo-scaffold's own (`GH_TOKEN` from `.env`); `pull` prefers the target
-  checkout's own `.env` when it has one, like `auth configure`
+- the token is repo-scaffold's own, resolved by owner like every other `--repo` command
+  (RS#365): `GH_TOKEN`, then `GH_TOKEN_<OWNER>` / `GITHUB_TOKEN_<OWNER>`, then `.env`.
+  `clone` uses the `--repo` owner; `pull` uses the owner of the checkout's `origin` and
+  prefers the target checkout's own `.env` when it has one, like `auth configure` (#442)
+- with no token for that owner it warns, naming the variable to set, and tries
+  unauthenticated (public repos only); a private repo then fails with a hint, not just
+  git's "could not read Username"
 - with no token they still run, unauthenticated (public repos only), and fail fast instead
   of prompting on a private one
 - `clone` requires `--path` to be absent or an empty directory; `pull` is `--ff-only`, so a

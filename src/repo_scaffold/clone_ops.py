@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,6 +40,36 @@ def _err(stderr: str, returncode: int = 1) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(
         args=[], returncode=returncode, stdout="", stderr=stderr
     )
+
+
+# What git prints when the server wants credentials and prompting is off.
+NO_CREDENTIAL_MARKER = "could not read Username"
+
+_ORIGIN_OWNER = re.compile(
+    r"^(?:https://(?:[^@/]*@)?|ssh://(?:[^@/]*@)?|[^@/:]+@)"
+    + re.escape(GITHUB_HOST)
+    + r"[:/]([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/[^/]+?/?$"
+)
+
+
+def owner_of_remote_url(url: str) -> str | None:
+    """Owner of a github.com remote URL (https, ssh, scp form), else None.
+
+    Returns only the owner, so a URL carrying userinfo is never echoed.
+    """
+    m = _ORIGIN_OWNER.match(url.strip())
+    return m.group(1) if m else None
+
+
+def origin_owner(path: Path) -> str | None:
+    """Owner of the checkout's `origin` GitHub remote, or None (#442)."""
+    worktree = path.resolve()
+    if not worktree.is_dir():
+        return None
+    cp = _git(["remote", "get-url", "origin"], token=None, cwd=worktree)
+    if cp.returncode != 0:
+        return None
+    return owner_of_remote_url(cp.stdout)
 
 
 def clone_url(repo: str) -> str:

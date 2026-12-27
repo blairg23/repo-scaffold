@@ -288,7 +288,7 @@ def test_cli_pull_missing_path_exits_one(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p, owner=None: TOKEN)
 
     assert main(["repo", "pull", "--path", str(tmp_path / "missing")]) == 1
     assert "Not a git working tree" in capsys.readouterr().err
@@ -322,7 +322,7 @@ def test_parser_knows_clone_and_pull() -> None:
 def test_cli_clone_and_pull_end_to_end(
     remote: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p, owner=None: TOKEN)
     target = tmp_path / "clone"
 
     assert main(["repo", "clone", "--repo", "o/r", "--path", str(target)]) == 0
@@ -342,11 +342,13 @@ def test_cli_warns_without_token(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p: "")
+    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p, owner=None: "")
     target = tmp_path / "clone"
 
     assert main(["repo", "clone", "--repo", "o/r", "--path", str(target)]) == 0
-    assert "no GH_TOKEN" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "no GitHub token for owner o" in err
+    assert "GITHUB_TOKEN_O" in err
 
 
 def test_cli_pull_failure_exits_one(
@@ -354,7 +356,129 @@ def test_cli_pull_failure_exits_one(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p: TOKEN)
+    monkeypatch.setattr("repo_scaffold.cli._token_for_auth_path", lambda _p, owner=None: TOKEN)
 
     assert main(["repo", "pull", "--path", str(tmp_path)]) == 1
     assert "Not a git working tree" in capsys.readouterr().err
+
+
+# -- owner-aware token (#442) -----------------------------------------------
+
+@pytest.mark.parametrize(
+    ("url", "owner"),
+    [
+        ("https://github.com/enkithoth/agents.git", "enkithoth"),
+        ("https://github.com/enkithoth/agents", "enkithoth"),
+        ("https://github.com/enkithoth/agents/", "enkithoth"),
+        (f"https://x-access-token:{TOKEN}@github.com/enkithoth/agents.git", "enkithoth"),
+        ("git@github.com:blairg23/repo-scaffold.git", "blairg23"),
+        ("ssh://git@github.com/blairg23/repo-scaffold.git", "blairg23"),
+        ("https://gitlab.com/enkithoth/agents.git", None),
+        ("https://github.com.evil.example/enkithoth/agents.git", None),
+        ("/srv/git/agents.git", None),
+        ("", None),
+    ],
+)
+def test_owner_of_remote_url(url: str, owner: str | None) -> None:
+    assert clone_ops.owner_of_remote_url(url) == owner
+
+
+def test_origin_owner_reads_the_remote(tmp_path: Path) -> None:
+    repo = tmp_path / "w"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert clone_ops.origin_owner(repo) is None
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin",
+         "https://github.com/enkithoth/agents.git"],
+        check=True,
+    )
+    assert clone_ops.origin_owner(repo) == "enkithoth"
+    assert clone_ops.origin_owner(tmp_path / "missing") is None
+
+
+def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Every *TOKEN* key: main() promotes e.g. GH_PROJECT_TOKEN to GH_TOKEN.
+    for key in list(os.environ):
+        if "TOKEN" in key.upper():
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+def test_clone_uses_the_owner_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", TOKEN)
+    seen: dict[str, object] = {}
+
+    def fake_clone(repo, path, token, branch=None):
+        seen.update(repo=repo, token=token)
+        return clone_ops._ok("ok")
+
+    monkeypatch.setattr(clone_ops, "repo_clone", fake_clone)
+    rc = main(["repo", "clone", "--repo", "enkithoth/agents", "--path", str(tmp_path / "c")])
+    assert rc == 0
+    assert seen == {"repo": "enkithoth/agents", "token": TOKEN}
+
+
+def test_clone_ignores_another_owners_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_BLAIRG23", TOKEN)
+    seen: dict[str, object] = {}
+
+    def fake_clone(repo, path, token, branch=None):
+        seen["token"] = token
+        return clone_ops._ok("ok")
+
+    monkeypatch.setattr(clone_ops, "repo_clone", fake_clone)
+    main(["repo", "clone", "--repo", "enkithoth/agents", "--path", str(tmp_path / "c")])
+    assert seen["token"] is None
+
+
+def test_pull_uses_the_origin_owner_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_ENKITHOTH", TOKEN)
+    repo = tmp_path / "w"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin",
+         "https://github.com/enkithoth/agents.git"],
+        check=True,
+    )
+    seen: dict[str, object] = {}
+
+    def fake_pull(path, token):
+        seen["token"] = token
+        return clone_ops._ok("ok")
+
+    monkeypatch.setattr(clone_ops, "repo_pull", fake_pull)
+    assert main(["repo", "pull", "--path", str(repo)]) == 0
+    assert seen["token"] == TOKEN
+
+
+def test_private_clone_without_token_gets_a_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN_BLAIRG23", TOKEN)
+
+    def fake_clone(repo, path, token, branch=None):
+        return clone_ops._err(
+            "git clone failed: fatal: could not read Username for "
+            "'https://github.com': terminal prompts disabled",
+            returncode=128,
+        )
+
+    monkeypatch.setattr(clone_ops, "repo_clone", fake_clone)
+    rc = main(["repo", "clone", "--repo", "enkithoth/agents", "--path", str(tmp_path / "c")])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "GITHUB_TOKEN_ENKITHOTH" in err
+    assert "Hint:" in err and "none were sent" in err
+    assert TOKEN not in err
