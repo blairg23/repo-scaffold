@@ -407,6 +407,8 @@ gate:
     - 5973496
 ```
 
+**Rook audit gate (#446).** Right before the merge call, `pr merge` also runs `rook-check-audit.py --gate --pr OWNER/REPO#N` from `$RS_ROOK_AUDIT_SCRIPT` (absolute path into a pinned enkithoth/agents worktree; no default) with the merger's own Discord token variable named in `$RS_ROOK_AUDIT_DISCORD_VAR`. Anything but exit 0, or either variable unset, refuses the merge (exit 1, nothing sent). Setup and a stand-alone check: AGENTS.md, "Rook audit gate".
+
 `pr merge` runs the same check on the current head first and refuses (`merge refused: ...`, exit 1, nothing sent) unless it passes. It then sends `sha=<verified head>` in the merge request, so GitHub rejects the merge (409) if the head moves between the check and the merge.
 
 ---

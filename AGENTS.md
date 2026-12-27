@@ -341,8 +341,27 @@ at that same verified head SHA:
 2. **`pr check-sop` is clean.** Every review thread is replied ("Fixed in <hash>. ..."),
    resolved and +1'd.
 Any of this data being unreadable refuses (fail closed). Order: merge hold, approval, CI,
-check-sop, then the SHA-pinned merge. This only binds merges made through rs; on a private
+check-sop, Rook audit, then the SHA-pinned merge. This only binds merges made through rs; on a private
 repo whose plan has no rulesets (see `check rules` UNPROTECTED) the GitHub UI can still merge.
+
+**Rook audit gate (#446).** Last step before the merge call: `pr merge` runs
+`python3 -I $RS_ROOK_AUDIT_SCRIPT --rook-user <Rook> --gate --discord-token-var
+$RS_ROOK_AUDIT_DISCORD_VAR --pr <owner/repo>#<n>` (enkithoth/agents `rook-check-audit.py`,
+agents#191). It flags any `rook-approved` check that Rook didn't post in his ledger. Only exit 0
+merges; exit 1 or 2, a timeout (300 s) or an OSError refuses (`merge refused: rook audit: ...`,
+exit 1, nothing sent). Every merger must set:
+1. **`RS_ROOK_AUDIT_SCRIPT`**: the absolute path to `shared/scripts/rook-check-audit.py` in a
+   worktree pinned to a reviewed agents commit (e.g. `~/worktrees/agents-rook-audit`). There is
+   **no default**: never the shared Dropbox checkout, never a fetch from `main`. The pin moves
+   only on purpose, after a gate change merges with Rook's check. Unset, relative or missing
+   refuses.
+2. **`RS_ROOK_AUDIT_DISCORD_VAR`**: the NAME of the merger's own bot Discord token variable
+   (e.g. `CLAWDIUS_DISCORD_BOT_TOKEN`); rs never picks one. Unset or not a valid name refuses.
+The script also needs `GITHUB_TOKEN_ENKITHOTH` (PR reads) and `GITHUB_TOKEN_CHECKS_READ`
+(check runs). Check a setup with the gate alone:
+`python3 -I "$RS_ROOK_AUDIT_SCRIPT" --gate --discord-token-var "$RS_ROOK_AUDIT_DISCORD_VAR" --pr OWNER/REPO#N`
+(must print `rook-gate: OK, ...` and exit 0). A pin check (worktree at its commit, no local edits)
+is a follow-up under enkithoth/agents#186.
 
 **Merge hold (#428).** `pr merge` also refuses while a merge-hold file exists, and it checks
 this before the approval gate. rs uses the first of these as an absolute path, never relative
