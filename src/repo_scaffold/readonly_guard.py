@@ -16,6 +16,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 
 from .auth_tokens import _TOKEN_KEYS
 
@@ -83,13 +84,72 @@ def refusal(ns: argparse.Namespace, env: Mapping[str, str] | None = None) -> str
     )
 
 
+# Path-like argparse attributes whose ``.env`` a command may read its token from later.
+_PATH_ATTRS = ("path", "auth_path")  # every path-like dest in build_parser() (see test)
+
+# (mode, sub) of the running CLI command, set by enforce(); None for library use.
+_ACTIVE: tuple[str, str | None] | None = None
+
+
+def _env_files(ns: argparse.Namespace) -> list[Path]:
+    dirs = [Path.cwd()]
+    for attr in _PATH_ATTRS:
+        value = getattr(ns, attr, None)
+        if isinstance(value, (str, Path)) and str(value):
+            dirs.append(Path(value).expanduser())
+    return [d / ".env" for d in dirs]
+
+
+def dotenv_refusal(ns: argparse.Namespace) -> str | None:
+    """Refuse a write command when a ``.env`` it may resolve its token from holds ``ghs_``.
+
+    Commands like ``auth configure --path X`` or ``repo pull --path X`` resolve the
+    token from X/.env after main() seeded the environment, so the env check alone
+    would miss it (Codex P2 on RS#438).
+    """
+    mode, sub = command_of(ns)
+    if (mode, sub) in READ_ONLY_COMMANDS:
+        return None
+    from .github_api import _load_env_file
+
+    for env_file in _env_files(ns):
+        try:
+            keys = app_token_keys(_load_env_file(env_file))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if keys:
+            shown = f"{mode} {sub}" if sub else mode
+            return (
+                f"Refused: 'rs {shown}' can write, and {', '.join(keys)} in {env_file} holds "
+                "a GitHub App installation token (ghs_). App tokens are read-only in rs."
+            )
+    return None
+
+
 def enforce(ns: argparse.Namespace, env: Mapping[str, str] | None = None) -> int | None:
     """Print the refusal and return exit code 2, or None when allowed."""
-    msg = refusal(ns, env)
+    global _ACTIVE
+    _ACTIVE = command_of(ns)
+    msg = refusal(ns, env) or dotenv_refusal(ns)
     if msg is None:
         return None
     print(msg, file=sys.stderr)
     return 2
+
+
+def check_resolved(token: str | None) -> None:
+    """Last line for late token resolution: a ``ghs_`` token resolved while a write
+    command runs exits 2. No-op outside the CLI (``_ACTIVE`` unset) and for reads."""
+    if _ACTIVE is None or _ACTIVE in READ_ONLY_COMMANDS or not is_app_token(token):
+        return
+    mode, sub = _ACTIVE
+    shown = f"{mode} {sub}" if sub else mode
+    print(
+        f"Refused: 'rs {shown}' resolved a GitHub App installation token (ghs_). "
+        "App tokens are read-only in rs.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 _GQL_COMMENT = re.compile(r"#[^\n]*")
@@ -118,7 +178,9 @@ def graphql_is_read(data: object) -> bool:
     return re.match(r"query\b", text) is not None
 
 
-def http_refusal(method: str, url: str, token: str, data: object, graphql_url: str) -> str | None:
+def http_refusal(
+    method: str, url: str, token: str, data: object, graphql_url: str
+) -> str | None:
     """Second line: refuse non-read HTTP calls made with a ``ghs_`` token."""
     if not is_app_token(token):
         return None

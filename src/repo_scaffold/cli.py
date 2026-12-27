@@ -335,11 +335,33 @@ def _token_for_auth_path(auth_path: Path | None) -> str:
     """
     from .github_api import _load_env_file, resolve_token
 
+    from .readonly_guard import check_resolved
+
     if auth_path is not None:
         own = resolve_token(_load_env_file(auth_path / ".env"))
         if own:
+            check_resolved(own)
             return own
     return token_from_repo(auth_path or Path.cwd()) or ""
+
+
+def _refuse_resolved_app_token(token: str | None, what: str) -> bool:
+    """Second guard for commands that resolve their token late (from --path's .env).
+
+    The main() guard only sees the ambient environment. A target checkout's .env can
+    still hold a ghs_ App token, and these commands write locally with it (credential
+    store, git config, clone/pull). App tokens are read-only in rs, so refuse.
+    """
+    from .readonly_guard import is_app_token
+
+    if token and is_app_token(token):
+        print(
+            f"Refused: '{what}' resolved a GitHub App installation token (ghs_) from the "
+            "target checkout. App tokens are read-only in rs.",
+            file=sys.stderr,
+        )
+        return True
+    return False
 
 
 def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
@@ -348,6 +370,8 @@ def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
 
     auth_path = Path(auth_path_arg).resolve() if auth_path_arg else None
     token = _token_for_auth_path(auth_path)
+    if _refuse_resolved_app_token(token, "rs auth configure"):
+        return 2
     cp = configure_auth(token, path=auth_path)
     if cp.returncode != 0:
         print(cp.stderr.strip(), file=sys.stderr)
@@ -366,10 +390,14 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
             print("Error: --repo must be in owner/repo format.", file=sys.stderr)
             return 2
         token = _token_for_auth_path(None) or None
+        if _refuse_resolved_app_token(token, "rs repo clone"):
+            return 2
         cp = repo_clone(repo, Path(ns.path), token, branch=ns.branch)
     else:
         target = Path(ns.path).resolve()
         token = _token_for_auth_path(target) or None
+        if _refuse_resolved_app_token(token, "rs repo pull"):
+            return 2
         cp = repo_pull(target, token)
 
     if token is None:

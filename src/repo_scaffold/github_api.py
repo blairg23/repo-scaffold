@@ -2476,10 +2476,15 @@ def token_from_repo(repo_dir: Path, owner: str | None = None) -> str | None:
         },
         owner=owner,
     )
+    from .readonly_guard import check_resolved
+
     if first:
+        check_resolved(first)
         return first
     env = dict(os.environ)
     for env_file in (repo_dir / ".env", Path.cwd() / ".env"):
         for k, v in _load_env_file(env_file).items():
             env.setdefault(k, v)
-    return resolve_token(env, owner=owner)
+    token = resolve_token(env, owner=owner)
+    check_resolved(token)
+    return token
