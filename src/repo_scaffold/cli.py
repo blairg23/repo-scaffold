@@ -113,6 +113,8 @@ from .github_api import (
     token_from_repo,
 )
 from .github_api import http_error_reason as github_http_error_reason
+from .merge_hold import active_merge_hold
+from .merge_hold import refusal_message as merge_hold_refusal
 from .approval_ops import (
     CONFIG_ERROR,
     ApprovalResult,
@@ -2123,8 +2125,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr_merge_cmd = pr_sub.add_parser(
         "merge",
         help=(
-            "Merge a pull request; refuses unless `rs pr verify-approval` passes "
-            "on the current head, and pins the merge to that SHA (#417)"
+            "Merge a pull request; refuses while a merge hold file exists "
+            "($AGENTS_ROOT/shared/MERGE-HOLD, #428), and unless `rs pr verify-approval` "
+            "passes on the current head, then pins the merge to that SHA (#417)"
         ),
     )
     pr_merge_cmd.add_argument("--repo", required=True)
@@ -4502,6 +4505,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.pr_command == "merge":
+            hold = active_merge_hold()
+            if hold is not None:
+                print(merge_hold_refusal(hold), file=sys.stderr)
+                return 1
             approval = _check_approval(target_repo, ns.pr_number, token, sha=None)
             if not approval.ok:
                 print(f"merge {approval.line()}", file=sys.stderr)
