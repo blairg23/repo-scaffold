@@ -32,7 +32,9 @@ from pathlib import Path
 
 SCRIPT_ENV = "RS_ROOK_AUDIT_SCRIPT"
 DISCORD_VAR_ENV = "RS_ROOK_AUDIT_DISCORD_VAR"
-ROOK_DISCORD_USER = "1562871315109773412"  # Rowan Rook's Discord account (ledger author)
+ROOK_DISCORD_USER = (
+    "1562871315109773412"  # Rowan Rook's Discord account (ledger author)
+)
 TIMEOUT_S = 300
 MAX_LINE = 1500
 _VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -44,15 +46,21 @@ class AuditGate:
     detail: str
 
     def line(self) -> str:
-        return f"rook audit: {self.detail}" if self.ok else f"merge refused: rook audit: {self.detail}"
+        return (
+            f"rook audit: {self.detail}"
+            if self.ok
+            else f"merge refused: rook audit: {self.detail}"
+        )
 
 
 def script_path(env: Mapping[str, str]) -> tuple[Path | None, str]:
     """(path, "") or (None, problem). No default location, on purpose."""
     explicit = (env.get(SCRIPT_ENV) or "").strip()
     if not explicit:
-        return None, (f"${SCRIPT_ENV} is not set: point it at rook-check-audit.py "
-                      "in the pinned agents worktree")
+        return None, (
+            f"${SCRIPT_ENV} is not set: point it at rook-check-audit.py "
+            "in the pinned agents worktree"
+        )
     path = Path(explicit).expanduser()
     if not path.is_absolute():
         return None, f"${SCRIPT_ENV} is not an absolute path: {explicit!r}"
@@ -70,9 +78,13 @@ def run_audit_gate(
     env = os.environ if env is None else env
     var = (env.get(DISCORD_VAR_ENV) or "").strip()
     if not var:
-        return AuditGate(False, (
-            f"${DISCORD_VAR_ENV} is not set: name YOUR bot's Discord token variable "
-            "(e.g. WARD_DISCORD_BOT_TOKEN); rs never picks one"))
+        return AuditGate(
+            False,
+            (
+                f"${DISCORD_VAR_ENV} is not set: name YOUR bot's Discord token variable "
+                "(e.g. WARD_DISCORD_BOT_TOKEN); rs never picks one"
+            ),
+        )
     if not _VAR_RE.match(var):
         return AuditGate(False, f"${DISCORD_VAR_ENV} is not an env var name: {var!r}")
     path, problem = script_path(env)
@@ -82,15 +94,27 @@ def run_audit_gate(
     # Every rs merge needs rook-approved (#417; no repo can opt out), so the PR being
     # merged is always audited at its head, however old (Rook's review on #448).
     # The ledger author is fixed: no override (Rook's review on #448).
-    cmd = [sys.executable, "-I", str(path), "--rook-user", ROOK_DISCORD_USER, "--gate",
-           "--discord-token-var", var, "--pr", f"{repo}#{int(pr_number)}"]
+    cmd = [
+        sys.executable,
+        "-I",
+        str(path),
+        "--rook-user",
+        ROOK_DISCORD_USER,
+        "--gate",
+        "--discord-token-var",
+        var,
+        "--pr",
+        f"{repo}#{int(pr_number)}",
+    ]
     try:
         cp = run(cmd, capture_output=True, text=True, timeout=TIMEOUT_S, env=dict(env))
     except subprocess.TimeoutExpired:
         return AuditGate(False, f"timed out after {TIMEOUT_S} s (could not check)")
     except OSError as e:
         return AuditGate(False, f"could not run {path}: {e.strerror or e}")
-    lines = (cp.stdout or "").strip().splitlines() or (cp.stderr or "").strip().splitlines()
+    lines = (cp.stdout or "").strip().splitlines() or (
+        cp.stderr or ""
+    ).strip().splitlines()
     text = (lines[-1] if lines else "no output")[:MAX_LINE]
     if cp.returncode == 0:
         return AuditGate(True, f"{text} ({source})")
