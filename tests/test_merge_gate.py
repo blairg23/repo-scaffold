@@ -247,3 +247,49 @@ def test_commit_checks_keeps_latest_run_per_name(
     cp = github_api.commit_checks(REPO, HEAD, TOKEN)
     assert cp.returncode == 0
     assert json.loads(cp.stdout) == [runs[1]]
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_merge_gate_refuses_more_than_one_page_of_checks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The real commit_checks feeds the gate: 101 runs on a 100-run page must refuse,
+    # not judge the first 100 (Codex on #439; guard from #440).
+    runs = [
+        {"id": i, "name": f"c{i}", "status": "completed", "conclusion": "success"}
+        for i in range(100)
+    ]
+    endpoint = f"/repos/{REPO}/commits/{HEAD}/check-runs?per_page=100"
+    fake = _fake(
+        monkeypatch,
+        [_page([_run(5)])],
+        extra={
+            ("GET", endpoint): _cp({"total_count": 101, "check_runs": runs}),
+            ("PUT", MERGE): _cp({"merged": True}),
+        },
+    )
+    monkeypatch.setattr(cli, "commit_checks", github_api.commit_checks)
+    assert _merge() == 1
+    err = capsys.readouterr().err
+    assert err.startswith("merge refused: CI: ") and "more than one page" in err
+    assert _puts(fake) == 0
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_merge_gate_reads_real_ci_with_checks_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # End to end through commit_checks: green CI on the checks token merges.
+    runs = [{"id": 1, "name": "lint", "status": "completed", "conclusion": "success"}]
+    endpoint = f"/repos/{REPO}/commits/{HEAD}/check-runs?per_page=100"
+    fake = _fake(
+        monkeypatch,
+        [_page([_run(5)])],
+        extra={
+            ("GET", endpoint): _cp({"total_count": 1, "check_runs": runs}),
+            ("PUT", MERGE): _cp({"merged": True}),
+        },
+    )
+    monkeypatch.setattr(cli, "commit_checks", github_api.commit_checks)
+    assert _merge() == 0
+    assert _puts(fake) == 1
