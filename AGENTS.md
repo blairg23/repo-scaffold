@@ -59,6 +59,22 @@ run on `gh`'s stored credentials. Remote deletion now requires:
 `delete` resolves and validates the token up front and fails before deleting anything if
 it is missing or rejected. `delete --local-only` touches no remote and needs no token.
 
+### Check runs on enkithoth need `GITHUB_TOKEN_CHECKS_READ` (#440)
+
+Fine-grained PATs can't read check runs on private repos; GitHub allows only GitHub App
+tokens there. So for `enkithoth/*` repos, every check-runs read (`pr checks`, `pr wait`,
+`pr annotations`, `pr verify-approval`, and through it `pr merge`) uses
+`GITHUB_TOKEN_CHECKS_READ` instead of `GH_TOKEN`:
+
+- It is a token from Rook's GitHub App that can only read checks, on `agents` and `o14y`.
+  It lasts one hour and is renewed every 30 minutes. A bot gets a new value on its next turn.
+- Nothing else uses it: the PR head, contents and the merge itself stay on `GH_TOKEN`.
+- Missing, expired (401) or refused (403): `rs` refuses with a one-line error that names
+  `GITHUB_TOKEN_CHECKS_READ`. There is no fallback to `GH_TOKEN` and no Actions-runs
+  fallback, so a missing token never looks like "checks passed".
+- Other owners work as before: `GH_TOKEN` reads check runs, and `pr checks`/`pr wait` fall
+  back to Actions runs on a 403 (#425).
+
 ---
 
 ## Local registry
@@ -269,8 +285,8 @@ poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
-poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
-poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]  # 403 without Checks: Read -> Actions runs only, no app checks (#425)
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); on `enkithoth/*` it reads checks with `GITHUB_TOKEN_CHECKS_READ` and refuses if that is missing or expired (#440); fails closed
+poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]  # 403 without Checks: Read -> Actions runs only, no app checks (#425); enkithoth/* uses GITHUB_TOKEN_CHECKS_READ and refuses instead (#440)
 poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
 ```
@@ -278,7 +294,7 @@ poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 
 `pr wait` polls until all checks pass (exit 0), any check fails (exit 1), or the timeout
 is reached (exit 2, default 30 min). Use it to block an agent loop on CI.
 
-**Without Checks: Read (#425).** If the token gets 403 from the check-runs API, `pr checks` and `pr wait` print a one-line stderr note and fall back to GitHub Actions workflow runs at the head SHA (every page, latest run per workflow; fails closed past 1,000 runs). That view covers Actions workflows ONLY: app check runs such as `rook-approved` are not in it, so exit 0 from `pr wait` then means "Actions passed", not "every check passed". Always confirm the gate separately with `pr verify-approval` (needs Checks: Read; fails closed).
+**Without Checks: Read (#425).** Not for `enkithoth/*`: there `GITHUB_TOKEN_CHECKS_READ` reads check runs and a 403 refuses (#440, see "Check runs on enkithoth"). Elsewhere, if the token gets 403 from the check-runs API, `pr checks` and `pr wait` print a one-line stderr note and fall back to GitHub Actions workflow runs at the head SHA (every page, latest run per workflow; fails closed past 1,000 runs). That view covers Actions workflows ONLY: app check runs such as `rook-approved` are not in it, so exit 0 from `pr wait` then means "Actions passed", not "every check passed". Always confirm the gate separately with `pr verify-approval` (needs Checks: Read; fails closed).
 
 **Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
 check the body against the target repo's issue/PR templates *before* any write to GitHub.

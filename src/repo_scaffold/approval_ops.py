@@ -124,10 +124,11 @@ def check_runs_by_name(
     runs: dict[int, dict[str, object]] = {}
     total: int | None = None
     for page in range(1, _MAX_PAGES + 1):
-        cp = github_api.rest("GET", f"{base}&page={page}", token)
+        # enkithoth: the read-only App token (#440); refuses if missing.
+        cp = github_api.checks_rest(repo, f"{base}&page={page}", token)
         if cp.returncode != 0:
             reason = github_api.http_error_reason(cp, f"check-runs page {page} failed")
-            if cp.returncode == 403:
+            if cp.returncode == 403 and not github_api.uses_checks_read_token(repo):
                 # Fine-grained PATs need "Checks: Read" for this endpoint.
                 reason = f"403: token lacks Checks read ({reason})"
             return None, reason

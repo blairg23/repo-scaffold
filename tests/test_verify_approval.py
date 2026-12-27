@@ -37,6 +37,8 @@ STALE = "5f04a4691dcfeac56ed54ad2333132200bfa8fca"
 ROOK = 5973496
 OTHER_APP = 15368
 TOKEN = "tok-SECRET-do-not-print"
+# enkithoth check-run reads use the read-only App token (#440); nothing else may.
+CHECKS_TOKEN = "ghs-CHECKS-READ-do-not-print"
 PULL = f"/repos/{REPO}/pulls/{PR}"
 RUNS = (
     f"/repos/{REPO}/commits/{HEAD}/check-runs"
@@ -89,7 +91,8 @@ class FakeRest:
     def __call__(
         self, method: str, endpoint: str, token: str, data: object = None
     ) -> Any:
-        assert token == TOKEN
+        is_checks = "/check-runs" in endpoint
+        assert token == (CHECKS_TOKEN if is_checks else TOKEN), endpoint
         self.calls.append((method, endpoint, data))
         if (method, endpoint) not in self.responses:
             return _cp('{"message": "Not Found"}', rc=404)
@@ -111,6 +114,7 @@ def _fake(
     responses.update(extra or {})
     fake = FakeRest(responses)
     monkeypatch.setattr(github_api, "rest", fake)
+    monkeypatch.setenv(github_api.CHECKS_READ_TOKEN_ENV, CHECKS_TOKEN)
     return fake
 
 
@@ -327,7 +331,10 @@ def test_check_runs_api_error_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     result = _verify()
     assert result.reason == API_ERROR and "403" in result.detail
-    assert result.line().startswith("refused: API error: 403: token lacks Checks read")
+    # enkithoth reads checks with the App token, so a 403 names that variable (#440).
+    assert result.line().startswith(
+        f"refused: API error: HTTP 403: {github_api.CHECKS_READ_TOKEN_ENV} was refused"
+    )
     assert "\n" not in result.line()
 
 
@@ -345,8 +352,10 @@ def test_merge_refuses_on_checks_403(
     )
     assert _merge() == 1
     err = capsys.readouterr().err
-    assert err.startswith("merge refused: API error: 403: token lacks Checks read")
-    assert TOKEN not in err
+    assert err.startswith(
+        f"merge refused: API error: HTTP 403: {github_api.CHECKS_READ_TOKEN_ENV} was refused"
+    )
+    assert TOKEN not in err and CHECKS_TOKEN not in err
     assert all(c[0] != "PUT" for c in fake.calls)
 
 

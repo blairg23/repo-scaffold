@@ -55,3 +55,9 @@ def _no_merge_hold_from_host(
     an empty temp dir. tests/test_merge_hold.py sets its own."""
     monkeypatch.setenv("AGENTS_ROOT", str(tmp_path_factory.mktemp("agents-root")))
     monkeypatch.delenv("RS_MERGE_HOLD_FILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_checks_read_token_from_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host may export GITHUB_TOKEN_CHECKS_READ (#440); tests set their own."""
+    monkeypatch.delenv("GITHUB_TOKEN_CHECKS_READ", raising=False)
