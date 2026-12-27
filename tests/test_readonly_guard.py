@@ -189,6 +189,29 @@ def test_graphql_is_read_rejects_non_mapping() -> None:
     assert not graphql_is_read({"query": "queryX { a }"})  # not the 'query' keyword
 
 
+@pytest.mark.parametrize("query", [
+    # Rook's case: harmless first op, operationName picks the mutation.
+    "query A { viewer { login } } mutation B { addComment(input: {}) { clientMutationId } }",
+    "{ viewer { login } }\nmutation B { x }",
+    "query A { a }\nsubscription S { s }",
+    # a '#' inside a string must not hide a later mutation from the check
+    'query A { f(x: "#") { a } } mutation B { x }',
+    "query A { a } # mutation B { x }",  # fail closed: comments count too
+    "query A { a } MUTATION B { x }",
+])
+def test_graphql_multi_operation_with_write_is_refused(query: str) -> None:
+    data = {"query": query, "operationName": "B"}
+    assert not graphql_is_read(data)
+    with mock.patch.object(urllib.request, "urlopen") as net:
+        cp = github_api._http("POST", github_api._GITHUB_GRAPHQL, APP_TOKEN, data)
+    assert cp.returncode == 2
+    net.assert_not_called()
+
+
+def test_graphql_multi_query_document_still_reads() -> None:
+    assert graphql_is_read({"query": "query A { a } query B { b }", "operationName": "B"})
+
+
 # --- commit_id in pr reviews ----------------------------------------------
 
 

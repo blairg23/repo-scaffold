@@ -93,14 +93,24 @@ def enforce(ns: argparse.Namespace, env: Mapping[str, str] | None = None) -> int
 
 
 _GQL_COMMENT = re.compile(r"#[^\n]*")
+_GQL_WRITE_WORD = re.compile(r"\b(mutation|subscription)\b", re.IGNORECASE)
 
 
 def graphql_is_read(data: object) -> bool:
-    """True only for a GraphQL query (not mutation/subscription)."""
+    """True only for a GraphQL document that holds nothing but queries.
+
+    A document may hold several operations and ``operationName`` picks one,
+    so a leading ``query`` proves nothing. Any ``mutation`` or
+    ``subscription`` word anywhere in the RAW text (comments and strings
+    included, so a ``#`` inside a string can't hide one) refuses the call.
+    That can refuse a harmless read; it never lets a write through.
+    """
     if not isinstance(data, Mapping):
         return False
     query = data.get("query")
     if not isinstance(query, str):
+        return False
+    if _GQL_WRITE_WORD.search(query):
         return False
     text = _GQL_COMMENT.sub("", query).lstrip()
     if text.startswith("{"):
