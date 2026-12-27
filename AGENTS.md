@@ -42,6 +42,21 @@ The `issue`, `pr`, `branch` and `label` commands pick the token from the owner i
 
 So an owner token in your shell beats a generic `GH_TOKEN` in `.env`. This is deliberate: the `.env` token is usually scoped to a different owner and would get a 401/403. If nothing resolves, rs names the variable to set (e.g. `GITHUB_TOKEN_ENKITHOTH`) and exits without calling GitHub. Token values are never printed.
 
+### GitHub App tokens (`ghs_`) are read-only
+
+A GitHub App installation token (it starts with `ghs_`) is minted for a reviewer bot so it can read checks and reviews through rs. rs never writes with one. Two layers enforce this (`src/repo_scaffold/readonly_guard.py`):
+
+1. **Command allowlist.** If any token variable rs reads (`GH_TOKEN`, `GITHUB_TOKEN`, `github_token`, `GH_TOKEN_<OWNER>`, `GITHUB_TOKEN_<OWNER>`) holds a `ghs_` value, rs runs only these commands and refuses everything else with exit code 2 before any network call:
+   - `pr list`, `pr view`, `pr template`, `pr checks`, `pr annotations`, `pr review-threads`, `pr reviews`, `pr list-comments`, `pr check-sop`, `pr wait`, `pr verify-approval`
+   - `issue view`, `issue list`, `issue template`
+   - `label list`
+   - `project list`, `project view`, `project items`
+2. **HTTP layer.** With a `ghs_` token, only `GET`/`HEAD` REST calls and GraphQL documents that are plain queries go out. A GraphQL document is refused if its raw text contains the word `mutation` or `subscription` anywhere (also inside comments or in a second operation), so field names such as `viewerSubscription` still read but a hidden write cannot slip through.
+
+**`.env` files count too.** For any command that is not on the allowlist, rs also opens the `.env` in the current directory and the `.env` of every `--path` checkout the command targets (`auth configure --path`, `workspace configure-auth --path`, `repo pull --path`, ...). If one of them holds a `ghs_` token, the command is refused before anything is written, including local writes such as git credential setup. A token resolved later (for example from a target checkout's `.env` during `repo pull`/`repo clone`) is checked again at the moment it is resolved.
+
+Refusals name the variable and the file, never the token value. Use a PAT (classic or fine-grained) for every write.
+
 ### A token is the only credential
 
 Every GitHub operation authenticates with `GH_TOKEN`/`GITHUB_TOKEN` against the REST and

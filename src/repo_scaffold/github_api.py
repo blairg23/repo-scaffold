@@ -157,6 +157,11 @@ def _http(
     token: str,
     data: object = None,
 ) -> subprocess.CompletedProcess[str]:
+    from .readonly_guard import http_refusal
+
+    refused = http_refusal(method, url, token, data, _GITHUB_GRAPHQL)
+    if refused:
+        return _err(refused, returncode=2)
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=body, headers=_headers(token), method=method)
     try:
@@ -2392,7 +2397,7 @@ def pr_reviews(
     pr_number: int,
     token: str,
 ) -> subprocess.CompletedProcess[str]:
-    """Return submitted reviews for a PR (reviewer login, state, submitted_at, body)."""
+    """Return submitted reviews for a PR (reviewer login, state, submitted_at, commit_id, body)."""
     cp = rest_paginated(f"/repos/{repo}/pulls/{pr_number}/reviews?per_page=100", token)
     if cp.returncode != 0:
         return cp
@@ -2406,6 +2411,7 @@ def pr_reviews(
             "user": r.get("user", {}).get("login", ""),
             "state": r.get("state", ""),
             "submitted_at": r.get("submitted_at", ""),
+            "commit_id": r.get("commit_id"),
             "body": r.get("body", ""),
         }
         for r in reviews
@@ -2538,10 +2544,15 @@ def token_from_repo(repo_dir: Path, owner: str | None = None) -> str | None:
         },
         owner=owner,
     )
+    from .readonly_guard import check_resolved
+
     if first:
+        check_resolved(first)
         return first
     env = dict(os.environ)
     for env_file in (repo_dir / ".env", Path.cwd() / ".env"):
         for k, v in _load_env_file(env_file).items():
             env.setdefault(k, v)
-    return resolve_token(env, owner=owner)
+    token = resolve_token(env, owner=owner)
+    check_resolved(token)
+    return token
