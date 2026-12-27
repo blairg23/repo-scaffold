@@ -84,3 +84,16 @@ def _green_merge_gate(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "commit_checks", _ci)
     monkeypatch.setattr(cli, "pr_check_sop", _sop)
+
+
+@pytest.fixture(autouse=True)
+def _clean_rook_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`rs pr merge` also runs the agents rook-check-audit gate (#446). Default it to
+    clean so merge tests about other gates stay offline; tests/test_rook_audit_gate.py
+    tests the real thing."""
+    from repo_scaffold.rook_audit_gate import AuditGate
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.run_audit_gate",
+        lambda repo, pr_number: AuditGate(True, "stub clean"),
+    )

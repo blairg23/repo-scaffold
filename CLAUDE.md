@@ -70,7 +70,7 @@ poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRAN
 poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); on `enkithoth/*` it reads checks with `GITHUB_TOKEN_CHECKS_READ` and refuses if that is missing or expired (#440); fails closed
-poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless, at the current head: `pr verify-approval` passes (#417), CI is green (every latest check completed success/skipped/neutral; no CI or >1 page refuses) and `pr check-sop` is clean (#434); then pins the merge to that SHA. Fails closed
+poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless, at the current head: `pr verify-approval` passes (#417), CI is green (every latest check completed success/skipped/neutral; no CI or >1 page refuses) and `pr check-sop` is clean (#434), and the Rook audit gate exits 0 (#446: needs `RS_ROOK_AUDIT_SCRIPT` = pinned agents worktree's rook-check-audit.py, and `RS_ROOK_AUDIT_DISCORD_VAR` = your bot's token var name; no default, see AGENTS.md); then pins the merge to that SHA. Fails closed
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]  # also `pr wait`; on 403 (no Checks: Read) falls back to Actions runs only -- app checks like rook-approved are NOT covered, so still run `pr verify-approval` (#425). On `enkithoth/*` check runs are read with `GITHUB_TOKEN_CHECKS_READ` and there is no fallback: missing/expired refuses (#440)
 poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
@@ -440,7 +440,8 @@ Do not use `workspace` commands -- they are obsolete.
   else the default agents checkout's `shared/MERGE-HOLD`; #428), `pr merge` refuses for
   everyone. It fails closed if the file can't be checked. Delete the file to lift the hold. See AGENTS.md.
   After the hold, `pr merge` refuses unless rook-approved, green CI and a clean `pr check-sop`
-  all hold at the same head SHA (#417, #434). See AGENTS.md.
+  all hold at the same head SHA (#417, #434), and then the Rook audit gate must exit 0 (#446;
+  needs `RS_ROOK_AUDIT_SCRIPT` and `RS_ROOK_AUDIT_DISCORD_VAR`, no default). See AGENTS.md.
 - **Fix CI and review comments immediately.** Push the fix, don't ask.
 - **Never run `docker` or `workspace` commands from inside a container.**
   You are already in the right place. Just work.
