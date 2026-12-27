@@ -61,3 +61,26 @@ def _no_merge_hold_from_host(
 def _no_checks_read_token_from_host(monkeypatch: pytest.MonkeyPatch) -> None:
     """The host may export GITHUB_TOKEN_CHECKS_READ (#440); tests set their own."""
     monkeypatch.delenv("GITHUB_TOKEN_CHECKS_READ", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _green_merge_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`rs pr merge` also checks CI and check-sop at the approved head (#434).
+    Default both to green so merge tests about other gates stay offline;
+    tests/test_merge_gate.py overrides them."""
+    import json
+    import subprocess
+
+    import repo_scaffold.cli as cli
+
+    def _ci(repo: str, sha: str, token: str) -> subprocess.CompletedProcess[str]:
+        runs = [{"name": "ci", "status": "completed", "conclusion": "success"}]
+        return subprocess.CompletedProcess([], 0, json.dumps(runs), "")
+
+    def _sop(
+        owner: str, repo: str, number: int, token: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, "[]", "")
+
+    monkeypatch.setattr(cli, "commit_checks", _ci)
+    monkeypatch.setattr(cli, "pr_check_sop", _sop)

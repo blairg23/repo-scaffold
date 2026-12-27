@@ -1364,16 +1364,31 @@ def test_check_gate_duplicate_names_is_drift(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
-def test_check_gate_list_error_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_gate_plan_gated_is_unprotected_exit_1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #434: the plan refusing rulesets means nothing gates merges: FAIL, exit 1.
     fake = FakeGitHub([_our_gate(rid=7)])
     fake.fail_list = "HTTP 403: Upgrade to GitHub Pro or make this repository public"
     monkeypatch.setattr(create_ops, "_api", fake)
     lines: list[str] = []
     summary = _check(fake, lines)
+    assert summary.exit_code == 1
+    assert summary.unknowns == ()
+    assert summary.drifts == (create_ops.UNPROTECTED_DETAIL,)
+    assert lines[-1] == f"FAIL  merge-gate ruleset: {create_ops.UNPROTECTED_DETAIL}"
+
+
+def test_check_gate_list_error_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([_our_gate(rid=7)])
+    fake.fail_list = "HTTP 403: Resource not accessible by personal access token"
+    monkeypatch.setattr(create_ops, "_api", fake)
+    lines: list[str] = []
+    summary = _check(fake, lines)
     assert summary.exit_code == 3
     assert lines[-1] == (
-        "UNKNOWN merge-gate ruleset: could not verify: "
-        "rulesets unavailable: private repo on Free plan"
+        "UNKNOWN merge-gate ruleset: could not verify: rulesets read failed: "
+        "HTTP 403: Resource not accessible by personal access token"
     )
 
 

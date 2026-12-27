@@ -3657,7 +3657,61 @@ def test_check_settings_all_reads_succeed_has_no_unverified(
     assert "PASS  managed default-branch ruleset" in lines
 
 
-@pytest.mark.parametrize(("code", "message"), [(403, _PRO_MESSAGE), (404, "Not Found")])
+def test_check_settings_plan_gated_rulesets_fail_as_unprotected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #434: a free-plan private repo has no gate at all; that is a FAIL, not UNKNOWN.
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch, {"/repos/acme/repo/rulesets": _api_error(403, _PRO_MESSAGE)}
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  managed default-branch ruleset" not in lines
+    assert (
+        f"FAIL  managed default-branch ruleset: {create_ops.UNPROTECTED_DETAIL}"
+        in lines
+    )
+    assert summary.unverified == ()
+    assert summary.failed == 1
+    assert any("UNPROTECTED" in d for d in summary.drifts)
+    assert "PASS  merge settings" in lines
+    assert summary.passed == 7
+
+
+def test_check_settings_plan_gated_skips_legacy_protection_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/rulesets": _api_error(403, _PRO_MESSAGE),
+            "/repos/acme/repo/branches/main/protection": _api_error(403, _PRO_MESSAGE),
+        },
+    )
+
+    summary = _run_check(lines)
+
+    assert summary.unverified == ()
+    assert summary.failed == 1
+    assert "SKIP  legacy branch protection (plan has none; see UNPROTECTED)" in lines
+
+
+def test_is_plan_gated_error_matches_only_plan_messages() -> None:
+    assert create_ops.is_plan_gated_error(f"HTTP 403: {_PRO_MESSAGE}")
+    assert create_ops.is_plan_gated_error(
+        "HTTP 403: Upgrade to GitHub Team to enable this"
+    )
+    assert not create_ops.is_plan_gated_error("HTTP 403: Resource not accessible")
+    assert not create_ops.is_plan_gated_error("HTTP 404: Not Found")
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [(403, "Resource not accessible by personal access token"), (404, "Not Found")],
+)
 def test_check_settings_ruleset_read_failure_is_unknown_not_pass(
     monkeypatch: pytest.MonkeyPatch, code: int, message: str
 ) -> None:
