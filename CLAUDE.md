@@ -69,7 +69,7 @@ poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless `pr verify-approval` passes on the current head, then pins the merge to that SHA (#417)
-poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]  # also `pr wait`; on 403 (no Checks: Read) falls back to Actions runs only -- app checks like rook-approved are NOT covered, so still run `pr verify-approval` (#425)
 poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr rerun --repo OWNER/REPO --pr-number N [--failed-only]
