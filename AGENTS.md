@@ -87,6 +87,8 @@ tokens there. So for `enkithoth/*` repos, every check-runs read (`pr checks`, `p
 - Missing, expired (401) or refused (403): `rs` refuses with a one-line error that names
   `GITHUB_TOKEN_CHECKS_READ`. There is no fallback to `GH_TOKEN` and no Actions-runs
   fallback, so a missing token never looks like "checks passed".
+- `blairg23/gemmerclan` works the same way with its own token, `GITHUB_TOKEN_CHECKS_READ_BLAIRG23`
+  (#450). It is matched on the repo, so the other `blairg23` repos keep the normal token.
 - Other owners work as before: `GH_TOKEN` reads check runs, and `pr checks`/`pr wait` fall
   back to Actions runs on a 403 (#425).
 

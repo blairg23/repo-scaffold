@@ -181,3 +181,90 @@ def test_pr_checks_refuses_more_than_one_page(monkeypatch: pytest.MonkeyPatch) -
     )
     cp = github_api.pr_checks(REPO, PR, TOKEN)
     assert cp.returncode != 0 and "more than one page" in cp.stderr
+
+
+# --- one repo of an owner that otherwise uses the normal token (#450) ----------------
+
+CLAN = "blairg23/gemmerclan"
+CLAN_ENV = "GITHUB_TOKEN_CHECKS_READ_BLAIRG23"
+CLAN_TOKEN = "ghs_FAKE_clan_checks"
+
+
+def _clan_rest(
+    monkeypatch: pytest.MonkeyPatch, check_rc: int = 0
+) -> list[tuple[str, str]]:
+    """Fake GitHub for CLAN; returns the (endpoint, token) calls."""
+    seen: list[tuple[str, str]] = []
+
+    def rest(method: str, endpoint: str, token: str, data: object = None) -> Any:
+        seen.append((endpoint, token))
+        if endpoint.endswith(f"/pulls/{PR}"):
+            return _cp({"head": {"sha": HEAD}})
+        if "/annotations" in endpoint:
+            return _cp([{"annotation_level": "notice", "path": "a", "message": "m"}])
+        if check_rc:
+            return _cp('{"message": "nope"}', rc=check_rc)
+        return _cp({"total_count": 1, "check_runs": [_run(7)]})
+
+    monkeypatch.setattr(github_api, "rest", rest)
+    monkeypatch.setattr(
+        github_api, "rest_paginated", lambda url, token: rest("GET", url, token)
+    )
+    monkeypatch.setenv(ENV, CHECKS_TOKEN)  # enkithoth's token must never be used here
+    monkeypatch.setenv(CLAN_ENV, CLAN_TOKEN)
+    return seen
+
+
+def _tokens(seen: list[tuple[str, str]]) -> set[tuple[bool, str]]:
+    return {("/check-runs" in endpoint, token) for endpoint, token in seen}
+
+
+def test_gemmerclan_is_matched_on_the_repo_not_the_owner() -> None:
+    assert github_api.checks_read_token_env(CLAN) == CLAN_ENV
+    assert github_api.checks_read_token_env("BlairG23/GemmerClan") == CLAN_ENV
+    assert github_api.checks_read_token_env("enkithoth/gemmerclan") == ENV
+    for other in (
+        "blairg23/repo-scaffold",
+        "blairg23/gemmerclan-two",
+        "someone/gemmerclan",
+        "blairg23",
+        "",
+    ):
+        assert github_api.checks_read_token_env(other) is None
+
+
+def test_gemmerclan_checks_approval_and_annotations_use_its_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for read in (
+        lambda: verify_approval(CLAN, PR, TOKEN).ok,
+        lambda: github_api.pr_checks(CLAN, PR, TOKEN).returncode == 0,
+        lambda: len(json.loads(github_api.pr_annotations(CLAN, PR, TOKEN).stdout)) == 1,
+    ):
+        seen = _clan_rest(monkeypatch)
+        assert read()
+        assert _tokens(seen) == {(False, TOKEN), (True, CLAN_TOKEN)}
+
+
+def test_gemmerclan_missing_token_refuses_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _clan_rest(monkeypatch)
+    monkeypatch.delenv(CLAN_ENV)
+    result = verify_approval(CLAN, PR, TOKEN)
+    assert not result.ok and result.reason == API_ERROR
+    assert f"{CLAN_ENV} is not set" in result.detail and CLAN in result.detail
+    cp = github_api.pr_checks(CLAN, PR, TOKEN)
+    assert cp.returncode != 0 and f"{CLAN_ENV} is not set" in cp.stderr
+    assert _tokens(seen) == {(False, TOKEN)}
+
+
+@pytest.mark.parametrize("rc", [401, 403])
+def test_gemmerclan_refused_token_names_its_variable_and_never_falls_back(
+    monkeypatch: pytest.MonkeyPatch, rc: int
+) -> None:
+    seen = _clan_rest(monkeypatch, check_rc=rc)
+    cp = github_api.pr_checks(CLAN, PR, TOKEN)
+    assert cp.returncode == rc and f"{CLAN_ENV} was re" in cp.stderr
+    assert not any("/actions/runs" in endpoint for endpoint, _ in seen)
+    assert CLAN_TOKEN not in cp.stderr and TOKEN not in cp.stderr

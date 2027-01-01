@@ -43,7 +43,7 @@ Before writing any code, verify every item below. These are non-negotiable and a
 
 ## Golden rule: use repo-scaffold for everything GitHub
 
-**Check runs on `enkithoth/*` need `GITHUB_TOKEN_CHECKS_READ` (#440).** `pr checks`, `pr wait`, `pr annotations` and `pr verify-approval` (so also `pr merge`) read check runs there with this read-only token from Rook's GitHub App (agents and o14y; lasts 1 h, renewed every 30 min; a bot sees a new value on its next turn). Missing or expired: `rs` refuses and names the variable, with no fallback. Other owners work as before (Actions fallback on 403). Details: AGENTS.md "Check runs on enkithoth".
+**Check runs on `enkithoth/*` need `GITHUB_TOKEN_CHECKS_READ` (#440).** `pr checks`, `pr wait`, `pr annotations` and `pr verify-approval` (so also `pr merge`) read check runs there with this read-only token from Rook's GitHub App (agents and o14y; lasts 1 h, renewed every 30 min; a bot sees a new value on its next turn). Missing or expired: `rs` refuses and names the variable, with no fallback. Other owners work as before (Actions fallback on 403). Details: AGENTS.md "Check runs on enkithoth". `blairg23/gemmerclan` works the same way with its own token, `GITHUB_TOKEN_CHECKS_READ_BLAIRG23` (#450); the other `blairg23` repos keep `GH_TOKEN`.
 
 **Never call `gh` CLI directly.** Always use `poetry run repo-scaffold` commands. The CLI uses GH_TOKEN and the GitHub REST/GraphQL API directly — no `gh` binary, no shell assumptions, no OS dependencies. Commands can be queued as CueQueue HTTP or build-tool jobs on any platform.
 

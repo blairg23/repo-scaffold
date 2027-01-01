@@ -42,22 +42,35 @@ def _err(stderr: str, returncode: int = 1) -> subprocess.CompletedProcess[str]:
 # ---------------------------------------------------------------------------
 
 # Fine-grained PATs can't read check runs on private repos (only GitHub App
-# tokens can). For these owners, check-run reads use a short-lived, read-only
-# App token from this variable, and nothing else ever uses it. Every other
-# call (PR head, contents, merge) stays on the normal token.
+# tokens can). For these owners and repos, check-run reads use a short-lived,
+# read-only App token from the named variable, and nothing else ever uses it.
+# Every other call (PR head, contents, merge) stays on the normal token.
 CHECKS_READ_TOKEN_ENV = "GITHUB_TOKEN_CHECKS_READ"
 CHECKS_READ_TOKEN_OWNERS = frozenset({"enkithoth"})
+# Single repos whose owner's other repos keep the normal token (#450).
+CHECKS_READ_TOKEN_REPOS = {
+    "blairg23/gemmerclan": "GITHUB_TOKEN_CHECKS_READ_BLAIRG23",
+}
+
+
+def checks_read_token_env(repo: str) -> str | None:
+    """Variable holding the checks-read token for `repo`; None = normal token."""
+    owner, _, name = (part.strip().casefold() for part in repo.partition("/"))
+    if owner in CHECKS_READ_TOKEN_OWNERS:
+        return CHECKS_READ_TOKEN_ENV
+    return CHECKS_READ_TOKEN_REPOS.get(f"{owner}/{name}")
 
 
 def uses_checks_read_token(repo: str) -> bool:
-    return repo.partition("/")[0].strip().casefold() in CHECKS_READ_TOKEN_OWNERS
+    return checks_read_token_env(repo) is not None
 
 
 def _checks_token_for(repo: str, token: str) -> str:
     """Token for a follow-up checks read (e.g. annotations) after checks_rest ran."""
-    if not uses_checks_read_token(repo):
+    env = checks_read_token_env(repo)
+    if env is None:
         return token
-    return os.environ.get(CHECKS_READ_TOKEN_ENV, "").strip() or token
+    return os.environ.get(env, "").strip() or token
 
 
 def checks_rest(
@@ -65,17 +78,22 @@ def checks_rest(
 ) -> subprocess.CompletedProcess[str]:
     """GET a check-runs endpoint for `repo` with the right token.
 
-    For owners in CHECKS_READ_TOKEN_OWNERS: a missing token is an error (no
-    fallback to the normal token), and a 401/403 names the variable so the
-    caller's refusal says what to fix. Other owners use `token` unchanged.
+    Where checks_read_token_env names a variable: a missing token is an error
+    (no fallback to the normal token), and a 401/403 names the variable so the
+    caller's refusal says what to fix. Other repos use `token` unchanged.
     """
-    if not uses_checks_read_token(repo):
+    env = checks_read_token_env(repo)
+    if env is None:
         return rest("GET", endpoint, token)
-    checks_token = os.environ.get(CHECKS_READ_TOKEN_ENV, "").strip()
+    checks_token = os.environ.get(env, "").strip()
     if not checks_token:
         return _err(
-            f"{CHECKS_READ_TOKEN_ENV} is not set; it is required to read check "
-            f"runs on {repo.partition('/')[0]} repos"
+            f"{env} is not set; it is required to read check runs on "
+            + (
+                f"{repo.partition('/')[0]} repos"
+                if env == CHECKS_READ_TOKEN_ENV
+                else repo
+            )
         )
     cp = rest("GET", endpoint, checks_token)
     if cp.returncode in (401, 403):
@@ -84,7 +102,7 @@ def checks_rest(
             403: "refused (not installed on this repo?)",
         }[cp.returncode]
         return _err(
-            f"{CHECKS_READ_TOKEN_ENV} was {why}: "
+            f"{env} was {why}: "
             + http_error_reason(cp, "no detail").removeprefix(
                 f"HTTP {cp.returncode}: "
             ),
@@ -2039,7 +2057,7 @@ def commit_checks(
     token: str,
 ) -> subprocess.CompletedProcess[str]:
     """Latest check run per name at one commit (Actions runs on a Checks 403,
-    except on enkithoth, where GITHUB_TOKEN_CHECKS_READ reads them and a 403
+    except where checks_read_token_env names a token: that reads them and a 403
     refuses, #440). More than one page refuses."""
     cp2 = checks_rest(
         repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
