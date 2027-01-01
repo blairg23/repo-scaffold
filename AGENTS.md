@@ -87,6 +87,8 @@ tokens there. So for `enkithoth/*` repos, every check-runs read (`pr checks`, `p
 - Missing, expired (401) or refused (403): `rs` refuses with a one-line error that names
   `GITHUB_TOKEN_CHECKS_READ`. There is no fallback to `GH_TOKEN` and no Actions-runs
   fallback, so a missing token never looks like "checks passed".
+- `blairg23/gemmerclan` works the same way with its own token, `GITHUB_TOKEN_CHECKS_READ_BLAIRG23`
+  (#450). It is matched on the repo, so the other `blairg23` repos keep the normal token.
 - Other owners work as before: `GH_TOKEN` reads check runs, and `pr checks`/`pr wait` fall
   back to Actions runs on a 403 (#425).
 
@@ -654,7 +656,7 @@ Examples: `feat/153-pr-update-state`, `fix/148-workspace-gcm`, `docs/161-pillar-
 
 ## PR titles
 
-Format: `type(scope): description (#NNN)`
+Format: `type(scope): description (#450)`
 
 Example: `feat(pr): add --state flag to pr update (#153)`
 
@@ -693,11 +695,11 @@ own edits to this workflow run on that PR, so a passing `validate-pr` (or
    To get faster feedback before attempting a commit, run it manually first.
    If Black reformats files, re-stage them and re-run (either way).
 4. Commit with a subject + blank line + body (see recent commits for style). No one-liners.
-5. Open a PR using the PR template. Title must follow `type(scope): description (#NNN)`:
+5. Open a PR using the PR template. Title must follow `type(scope): description (#450)`:
    ```bash
    poetry run repo-scaffold pr create \
      --repo blairg23/repo-scaffold \
-     --title "feat(scope): your change (#NNN)" \
+     --title "feat(scope): your change (#450)" \
      --head feat/NNN-short-description \
      --body-file .github/pull_request_template.md
    ```
@@ -745,7 +747,7 @@ be checked manually.
 Deciding to execute means, in this order: **create a ticket -> work the ticket -> open a PR -> link both.**
 
 - No implementation work starts without an issue to trace it to. If one doesn't exist, file it first (after searching open AND closed issues for overlap, per Standing rules).
-- The PR that implements a ticket must reference it in both places: the PR title ends with `(#NNN)`, and the PR body links it via `Closes #NNN` (or `Related Issues / Epics` in the target repo's own template).
+- The PR that implements a ticket must reference it in both places: the PR title ends with `(#450)`, and the PR body links it via `Closes #450` (or `Related Issues / Epics` in the target repo's own template).
 - This holds even for small or "obvious" fixes -- there is no size threshold below which the ticket step is skipped.
 - **Exception: automated maintenance PRs opened directly by repo-scaffold's own tooling** (e.g. `sync templates`, `sync configs`, the dependabot.yml PR fallback in `apply rules`) are exempt. These are fully mechanical -- the change is entirely determined by repo-scaffold's own canonical source, no judgment call is being tracked -- the same way Dependabot itself never files a ticket before opening a PR. Agent-driven work is never exempt; this applies only to repo-scaffold's own bot-like automation.
 
