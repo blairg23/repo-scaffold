@@ -755,7 +755,7 @@ Use `repo-scaffold pr create` for all PR operations -- no `gh` CLI required:
 ```bash
 poetry run repo-scaffold pr create \
   --repo OWNER/REPO \
-  --title "type(scope): description (#450)" \
+  --title "type(scope): description (#NNN)" \
   --head <branch> \
   --base main \
   --body-file .github/pull_request_template.md
