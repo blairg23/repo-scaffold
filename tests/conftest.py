@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
 
 import repo_scaffold.backlog_ops as backlog_ops
@@ -44,6 +51,227 @@ def _stub_codeql_default_setup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(create_ops, "_plan_code_scanning_default_setup", _standard)
+
+
+# ---------------------------------------------------------------------------
+# Hermetic sandbox (#430). A dev box once had TMPDIR inside another git checkout:
+# tmp_path landed inside that repo, and the configure_auth "not a repo" tests
+# rewrote ITS credential.helper and .git/.git-credentials. So, before any test:
+# tmp, HOME and git's global/system config all point into a sandbox that is not
+# inside any git repo, git can't search above it, and pytest refuses to start
+# if that can't be guaranteed.
+# ---------------------------------------------------------------------------
+
+
+_WATCHED_REPOS = pytest.StashKey[list[Path]]()
+_CLEANUP_DIR = pytest.StashKey[Path]()
+# Env var names present right after pytest_configure's scrub (tests may set
+# GH_TOKEN etc. later, so the sandbox test checks this snapshot).
+ENV_AFTER_SCRUB: frozenset[str] = frozenset()
+
+
+def stray_credential_files(repos: list[Path]) -> list[Path]:
+    """Every `.git-credentials*` file in these repos' .git dirs (or worktree roots)."""
+    found: list[Path] = []
+    for repo in repos:
+        git = repo / ".git"
+        for where in (git, repo):
+            if where.is_dir():
+                found.extend(sorted(where.glob(".git-credentials*")))
+    return found
+
+
+def enclosing_git_repo(path: Path) -> Path | None:
+    """The first directory at or above `path` that holds a `.git`, else None."""
+    p = path.resolve()
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def _safe_temp_root() -> Path | None:
+    candidates = [os.environ.get("TMPDIR"), tempfile.gettempdir(), "/tmp"]
+    for c in candidates:
+        if c and Path(c).is_dir() and enclosing_git_repo(Path(c)) is None:
+            return Path(c).resolve()
+    return None
+
+
+# Git env vars that point git at a specific repo (GIT_DIR, GIT_WORK_TREE,
+# GIT_COMMON_DIR, ...). An inherited one makes `git rev-parse` inside a test
+# resolve to the caller's repo instead of the sandbox (#430, Rook). Used if
+# `git rev-parse --local-env-vars` can't run.
+_GIT_LOCAL_ENV_FALLBACK = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
+
+
+def git_local_env_vars() -> list[str]:
+    """Names git treats as repo-local (`git rev-parse --local-env-vars`)."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        out = []
+    return sorted(set(out) | set(_GIT_LOCAL_ENV_FALLBACK))
+
+
+def scrubbed_env_names(env: dict[str, str] | os._Environ[str]) -> list[str]:
+    """Every env var the sandbox removes: repo-pointing git vars and GitHub tokens."""
+    git_vars = set(git_local_env_vars())
+    return sorted(
+        k
+        for k in env
+        if k in git_vars
+        or k.startswith("GIT_CONFIG_KEY_")
+        or k.startswith("GIT_CONFIG_VALUE_")
+        or k in ("GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        or k.startswith("GITHUB_TOKEN")
+    )
+
+
+def real_git_dir(path: Path) -> Path | None:
+    """The common git dir for `path` (`git rev-parse --git-common-dir`), else None."""
+    try:
+        out = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(path),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(out).resolve() if out else None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # Repos the suite must never leave credentials in (checked again at the end):
+    # the repo under test, and any repo around the caller's cwd/TMPDIR/HOME.
+    watched = {config.rootpath}
+    for raw in (os.getcwd(), os.environ.get("TMPDIR"), os.environ.get("HOME")):
+        repo_of = enclosing_git_repo(Path(raw)) if raw else None
+        if repo_of is not None:
+            watched.add(repo_of)
+    repos = {r for r in (enclosing_git_repo(w) for w in watched) if r is not None}
+    # An inherited GIT_DIR / GIT_COMMON_DIR is watched as-is (it is the git
+    # dir itself), then removed with the other repo-pointing vars below.
+    for name in ("GIT_DIR", "GIT_COMMON_DIR"):
+        raw = os.environ.get(name)
+        if raw and Path(raw).is_dir():
+            repos.add(Path(raw).resolve())
+    for name in scrubbed_env_names(os.environ):
+        del os.environ[name]
+    # In a linked worktree `.git` is a file; credentials land in the real
+    # (common) git dir, so watch that too (#430, Rook).
+    repos |= {d for d in (real_git_dir(r) for r in list(repos)) if d is not None}
+    config.stash[_WATCHED_REPOS] = sorted(repos)
+    global ENV_AFTER_SCRUB
+    ENV_AFTER_SCRUB = frozenset(os.environ)
+    given = config.option.basetemp
+    if given:
+        repo = enclosing_git_repo(
+            Path(given).parent if not Path(given).exists() else Path(given)
+        )
+        if repo is not None:
+            pytest.exit(
+                f"refusing to run: --basetemp {given} is inside git repo {repo} (#430)",
+                returncode=4,
+            )
+        root = Path(given).resolve().parent
+        cleanup = None
+    else:
+        safe = _safe_temp_root()
+        if safe is None:
+            pytest.exit(
+                "refusing to run: no temp dir outside a git repo (set TMPDIR) (#430)",
+                returncode=4,
+            )
+        root = Path(tempfile.mkdtemp(prefix="rs-pytest-", dir=safe))
+        config.option.basetemp = str(root / "basetemp")
+        cleanup = root
+    sandbox = Path(tempfile.mkdtemp(prefix="sandbox-", dir=root))
+    # Setting basetemp skips pytest's own numbered-dir retention, so remove
+    # what this hook made at the end: the whole auto root, or just the
+    # sandbox next to a caller's --basetemp. RS_KEEP_TEST_TMP=1 keeps it.
+    config.stash[_CLEANUP_DIR] = cleanup if cleanup is not None else sandbox
+    home = sandbox / "home"
+    home.mkdir()
+    gitconfig = home / ".gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = repo-scaffold tests\n\temail = tests@example.invalid\n"
+        "[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    os.environ.update(
+        {
+            "TMPDIR": str(root),
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": str(root),
+        }
+    )
+    tempfile.tempdir = str(root)
+    for checked in (root, gitconfig):
+        repo = enclosing_git_repo(checked)
+        if repo is not None:
+            pytest.exit(
+                f"refusing to run: {checked} is inside git repo {repo} (#430)",
+                returncode=4,
+            )
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run if any watched repo holds a `.git-credentials*` file (#430, Rook)."""
+    stray = stray_credential_files(session.config.stash.get(_WATCHED_REPOS, []))
+    if stray:
+        names = ", ".join(str(p) for p in stray)
+        print(
+            f"\nERROR: credential file(s) inside a real repo after the tests: {names} "
+            "(#430). Move them out of the repo and rotate the token.",
+            file=sys.stderr,
+        )
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Remove the sandbox this conftest created, unless RS_KEEP_TEST_TMP=1."""
+    target = config.stash.get(_CLEANUP_DIR, None)
+    if target is None or os.environ.get("RS_KEEP_TEST_TMP") == "1":
+        return
+    shutil.rmtree(target, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
