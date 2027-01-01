@@ -272,3 +272,56 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     if target is None or os.environ.get("RS_KEEP_TEST_TMP") == "1":
         return
     shutil.rmtree(target, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_merge_hold_from_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The host may have a live $AGENTS_ROOT/shared/MERGE-HOLD (or the default
+    agents path may hold one); unit tests must not see it. Point AGENTS_ROOT at
+    an empty temp dir. tests/test_merge_hold.py sets its own."""
+    monkeypatch.setenv("AGENTS_ROOT", str(tmp_path_factory.mktemp("agents-root")))
+    monkeypatch.delenv("RS_MERGE_HOLD_FILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_checks_read_token_from_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host may export GITHUB_TOKEN_CHECKS_READ (#440); tests set their own."""
+    monkeypatch.delenv("GITHUB_TOKEN_CHECKS_READ", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _green_merge_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`rs pr merge` also checks CI and check-sop at the approved head (#434).
+    Default both to green so merge tests about other gates stay offline;
+    tests/test_merge_gate.py overrides them."""
+    import json
+    import subprocess
+
+    import repo_scaffold.cli as cli
+
+    def _ci(repo: str, sha: str, token: str) -> subprocess.CompletedProcess[str]:
+        runs = [{"name": "ci", "status": "completed", "conclusion": "success"}]
+        return subprocess.CompletedProcess([], 0, json.dumps(runs), "")
+
+    def _sop(
+        owner: str, repo: str, number: int, token: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, "[]", "")
+
+    monkeypatch.setattr(cli, "commit_checks", _ci)
+    monkeypatch.setattr(cli, "pr_check_sop", _sop)
+
+
+@pytest.fixture(autouse=True)
+def _clean_rook_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`rs pr merge` also runs the agents rook-check-audit gate (#446). Default it to
+    clean so merge tests about other gates stay offline; tests/test_rook_audit_gate.py
+    tests the real thing."""
+    from repo_scaffold.rook_audit_gate import AuditGate
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.run_audit_gate",
+        lambda repo, pr_number: AuditGate(True, "stub clean"),
+    )

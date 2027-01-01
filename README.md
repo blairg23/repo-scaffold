@@ -396,7 +396,7 @@ poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT
 - `not success`: the newest allowed run concluded something else (a later failure overrides an earlier success)
 - `in progress`: an allowed run is queued or in progress
 - `head moved`: `--sha` is not exactly the current head (use it to pin what you reviewed or will install)
-- `API error`: no token, an HTTP error, a malformed or short page, or more than 100 pages. A token without **Checks: Read** gets `API error: 403: token lacks Checks read`
+- `API error`: no token, an HTTP error, a malformed or short page, or more than 100 pages. A token without **Checks: Read** gets `API error: 403: token lacks Checks read`. On `enkithoth/*` check runs are read with `GITHUB_TOKEN_CHECKS_READ` (a read-only token from Rook's GitHub App, lasts 1 h, renewed every 30 min) and there is no fallback: missing gives `API error: GITHUB_TOKEN_CHECKS_READ is not set ...`, a 401/403 gives `... was rejected`/`was refused` (#440). See AGENTS.md "Check runs on enkithoth"
 - `config error`: a bad `gate.approval_app_ids`
 
 It fails closed and never prints the token. The token comes from `GH_TOKEN`, then `GITHUB_TOKEN_<OWNER>`, the same as every other `pr` command. **`rook-approved` is trusted only from the Rook App (`rook-meowy-review`, App ID 5973496).** That set is built into rs, never read from a file. A repo's `.repo-scaffold.yml` can only **narrow** it with `gate.approval_app_ids`. Any id outside the built-in set (for example 15368, `github-actions`, which a PR's own workflow could use to post a `rook-approved` run) refuses with `config error`, because that file lives in the checkout being gated. Like `gate.required_checks`, the key is read only from a clone whose remote is exactly `OWNER/REPO`. An empty list, a non-numeric id or an empty result is an error, never a fallback. To revoke an earlier pass, Rook posts a newer `rook-approved` run with `conclusion: failure`, and the newest run wins:
@@ -406,6 +406,8 @@ gate:
   approval_app_ids:
     - 5973496
 ```
+
+**Rook audit gate (#446).** Right before the merge call, `pr merge` also runs `rook-check-audit.py --gate --pr OWNER/REPO#N` from `$RS_ROOK_AUDIT_SCRIPT` (absolute path into a pinned enkithoth/agents worktree; no default) with the merger's own Discord token variable named in `$RS_ROOK_AUDIT_DISCORD_VAR`. Anything but exit 0, or either variable unset, refuses the merge (exit 1, nothing sent). Setup and a stand-alone check: AGENTS.md, "Rook audit gate".
 
 `pr merge` runs the same check on the current head first and refuses (`merge refused: ...`, exit 1, nothing sent) unless it passes. It then sends `sha=<verified head>` in the merge request, so GitHub rejects the merge (409) if the head moves between the check and the merge.
 
@@ -718,6 +720,21 @@ Fine-grained PAT guidance:
 - `Workflows`: Read and write (workflow file pushes)
 
 Note: if your org policy blocks some operations for fine-grained PATs (especially repo creation), use a classic PAT.
+
+### GitHub App tokens (`ghs_`) are read-only
+
+A GitHub App installation token (it starts with `ghs_`) is minted for a reviewer bot so it can read checks and reviews through rs. rs never writes with one. Two layers enforce this (`src/repo_scaffold/readonly_guard.py`):
+
+1. **Command allowlist.** If any token variable rs reads (`GH_TOKEN`, `GITHUB_TOKEN`, `github_token`, `GH_TOKEN_<OWNER>`, `GITHUB_TOKEN_<OWNER>`) holds a `ghs_` value, rs runs only these commands and refuses everything else with exit code 2 before any network call:
+   - `pr list`, `pr view`, `pr template`, `pr checks`, `pr annotations`, `pr review-threads`, `pr reviews`, `pr list-comments`, `pr check-sop`, `pr wait`, `pr verify-approval`
+   - `issue view`, `issue list`, `issue template`
+   - `label list`
+   - `project list`, `project view`, `project items`
+2. **HTTP layer.** With a `ghs_` token, only `GET`/`HEAD` REST calls and GraphQL documents that are plain queries go out. A GraphQL document is refused if its raw text contains the word `mutation` or `subscription` anywhere (also inside comments or in a second operation), so field names such as `viewerSubscription` still read but a hidden write cannot slip through.
+
+**`.env` files count too.** For any command that is not on the allowlist, rs also opens the `.env` in the current directory and the `.env` of every `--path` checkout the command targets (`auth configure --path`, `workspace configure-auth --path`, `repo pull --path`, ...). If one of them holds a `ghs_` token, the command is refused before anything is written, including local writes such as git credential setup. A token resolved later (for example from a target checkout's `.env` during `repo pull`/`repo clone`) is checked again at the moment it is resolved.
+
+Refusals name the variable and the file, never the token value. Use a PAT (classic or fine-grained) for every write.
 
 ## Custom markdown templates
 

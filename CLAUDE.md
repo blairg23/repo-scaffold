@@ -43,6 +43,8 @@ Before writing any code, verify every item below. These are non-negotiable and a
 
 ## Golden rule: use repo-scaffold for everything GitHub
 
+**Check runs on `enkithoth/*` need `GITHUB_TOKEN_CHECKS_READ` (#440).** `pr checks`, `pr wait`, `pr annotations` and `pr verify-approval` (so also `pr merge`) read check runs there with this read-only token from Rook's GitHub App (agents and o14y; lasts 1 h, renewed every 30 min; a bot sees a new value on its next turn). Missing or expired: `rs` refuses and names the variable, with no fallback. Other owners work as before (Actions fallback on 403). Details: AGENTS.md "Check runs on enkithoth".
+
 **Never call `gh` CLI directly.** Always use `poetry run repo-scaffold` commands. The CLI uses GH_TOKEN and the GitHub REST/GraphQL API directly — no `gh` binary, no shell assumptions, no OS dependencies. Commands can be queued as CueQueue HTTP or build-tool jobs on any platform.
 
 ## Available commands
@@ -67,9 +69,9 @@ poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_
 poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT" | --body-file F] [--draft]
 poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
-poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
-poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless `pr verify-approval` passes on the current head, then pins the merge to that SHA (#417)
-poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); on `enkithoth/*` it reads checks with `GITHUB_TOKEN_CHECKS_READ` and refuses if that is missing or expired (#440); fails closed
+poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]  # ⚠ human-only -- agents never merge. Refuses unless, at the current head: `pr verify-approval` passes (#417), CI is green (every latest check completed success/skipped/neutral; no CI or >1 page refuses) and `pr check-sop` is clean (#434), and the Rook audit gate exits 0 (#446: needs `RS_ROOK_AUDIT_SCRIPT` = pinned agents worktree's rook-check-audit.py, and `RS_ROOK_AUDIT_DISCORD_VAR` = your bot's token var name; no default, see AGENTS.md); then pins the merge to that SHA. Fails closed
+poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]  # also `pr wait`; on 403 (no Checks: Read) falls back to Actions runs only -- app checks like rook-approved are NOT covered, so still run `pr verify-approval` (#425). On `enkithoth/*` check runs are read with `GITHUB_TOKEN_CHECKS_READ` and there is no fallback: missing/expired refuses (#440)
 poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr annotations --repo OWNER/REPO --pr-number N [--json]
 poetry run repo-scaffold pr rerun --repo OWNER/REPO --pr-number N [--failed-only]
@@ -122,10 +124,14 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK
 #   DRIFT <check>: <detail>   verified drift
-#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (403, e.g.
-#                     rulesets on a private personal repo without GitHub Pro; an unexpected
-#                     404; a network error; a bad response). Never reported as PASS.
-# Exit codes: 0 all checks pass, 1 drift found, 3 at least one check could not be verified.
+#   FAIL <check>: UNPROTECTED: ...   GitHub's plan refuses rulesets/branch protection on this
+#                     private repo ("Upgrade to GitHub Pro/Team" 403 on listing rulesets), so
+#                     nothing gates merges. Counts as drift: exit 1, not 3 (#434). The legacy
+#                     branch-protection read then prints SKIP instead of a second error.
+#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (any other 403,
+#                     e.g. a token scope; an unexpected 404; a network error; a bad
+#                     response; a ruleset detail read failing after a good list). Never PASS.
+# Exit codes: 0 all checks pass, 1 drift or UNPROTECTED found, 3 at least one check could not be verified.
 # 3 outranks 1: any UNKNOWN exits 3 even when drift was also found, so CI never treats a
 # partly unread repo as clean. Treat exit 3 as "fix access or check by hand", not as drift.
 
@@ -348,6 +354,8 @@ Token lives in `.env` as `GH_TOKEN`. Commands pick it up automatically via `_see
 
 Owner-specific tokens (`GH_TOKEN_<OWNER>` / `GITHUB_TOKEN_<OWNER>`) and their precedence over a `.env` `GH_TOKEN` for `issue`/`pr`/`branch`/`label`: see AGENTS.md "Owner-specific tokens".
 
+A GitHub App token (`ghs_`) makes rs read-only: only the read commands on the allowlist run, the HTTP layer sends only GET/HEAD and GraphQL queries (any document containing `mutation`/`subscription` is refused), and a `ghs_` token in the cwd `.env` or a `--path` checkout's `.env` blocks every non-read command, local writes included. Refusals name the variable, never the value. Full list: AGENTS.md "GitHub App tokens (`ghs_`) are read-only"; code: `readonly_guard.py`.
+
 A token is now the *only* accepted credential, including for `delete`. `delete` used to
 shell out to `gh repo delete` and so could ride on an authenticated `gh` credential store;
 it now calls the REST API directly, so remote deletion requires `GH_TOKEN`/`GITHUB_TOKEN`
@@ -428,6 +436,12 @@ Do not use `workspace` commands -- they are obsolete.
 
 - **No approval requests.** Do the work, push a PR. The PR is the gate.
 - **Only the repo owner merges PRs.** Never call `pr merge`.
+  While the merge-hold file exists (`$RS_MERGE_HOLD_FILE`, else `$AGENTS_ROOT/shared/MERGE-HOLD`,
+  else the default agents checkout's `shared/MERGE-HOLD`; #428), `pr merge` refuses for
+  everyone. It fails closed if the file can't be checked. Delete the file to lift the hold. See AGENTS.md.
+  After the hold, `pr merge` refuses unless rook-approved, green CI and a clean `pr check-sop`
+  all hold at the same head SHA (#417, #434), and then the Rook audit gate must exit 0 (#446;
+  needs `RS_ROOK_AUDIT_SCRIPT` and `RS_ROOK_AUDIT_DISCORD_VAR`, no default). See AGENTS.md.
 - **Fix CI and review comments immediately.** Push the fix, don't ask.
 - **Never run `docker` or `workspace` commands from inside a container.**
   You are already in the right place. Just work.

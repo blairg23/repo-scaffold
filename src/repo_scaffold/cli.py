@@ -86,6 +86,7 @@ from .github_api import (
     label_delete,
     label_list,
     COMMIT_STATUS_STATES,
+    commit_checks,
     commit_resolve_sha,
     commit_status_create,
     commit_status_endpoint,
@@ -113,6 +114,10 @@ from .github_api import (
     token_from_repo,
 )
 from .github_api import http_error_reason as github_http_error_reason
+from .merge_gate import evaluate_ci, evaluate_sop, parse_json_list
+from .merge_hold import active_merge_hold
+from .merge_hold import refusal_message as merge_hold_refusal
+from .rook_audit_gate import run_audit_gate
 from .approval_ops import (
     CONFIG_ERROR,
     ApprovalResult,
@@ -333,11 +338,33 @@ def _token_for_auth_path(auth_path: Path | None) -> str:
     """
     from .github_api import _load_env_file, resolve_token
 
+    from .readonly_guard import check_resolved
+
     if auth_path is not None:
         own = resolve_token(_load_env_file(auth_path / ".env"))
         if own:
+            check_resolved(own)
             return own
     return token_from_repo(auth_path or Path.cwd()) or ""
+
+
+def _refuse_resolved_app_token(token: str | None, what: str) -> bool:
+    """Second guard for commands that resolve their token late (from --path's .env).
+
+    The main() guard only sees the ambient environment. A target checkout's .env can
+    still hold a ghs_ App token, and these commands write locally with it (credential
+    store, git config, clone/pull). App tokens are read-only in rs, so refuse.
+    """
+    from .readonly_guard import is_app_token
+
+    if token and is_app_token(token):
+        print(
+            f"Refused: '{what}' resolved a GitHub App installation token (ghs_) from the "
+            "target checkout. App tokens are read-only in rs.",
+            file=sys.stderr,
+        )
+        return True
+    return False
 
 
 def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
@@ -346,6 +373,8 @@ def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
 
     auth_path = Path(auth_path_arg).resolve() if auth_path_arg else None
     token = _token_for_auth_path(auth_path)
+    if _refuse_resolved_app_token(token, "rs auth configure"):
+        return 2
     cp = configure_auth(token, path=auth_path)
     if cp.returncode != 0:
         print(cp.stderr.strip(), file=sys.stderr)
@@ -364,10 +393,14 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
             print("Error: --repo must be in owner/repo format.", file=sys.stderr)
             return 2
         token = _token_for_auth_path(None) or None
+        if _refuse_resolved_app_token(token, "rs repo clone"):
+            return 2
         cp = repo_clone(repo, Path(ns.path), token, branch=ns.branch)
     else:
         target = Path(ns.path).resolve()
         token = _token_for_auth_path(target) or None
+        if _refuse_resolved_app_token(token, "rs repo pull"):
+            return 2
         cp = repo_pull(target, token)
 
     if token is None:
@@ -2123,8 +2156,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr_merge_cmd = pr_sub.add_parser(
         "merge",
         help=(
-            "Merge a pull request; refuses unless `rs pr verify-approval` passes "
-            "on the current head, and pins the merge to that SHA (#417)"
+            "Merge a pull request; refuses while a merge hold file exists "
+            "($AGENTS_ROOT/shared/MERGE-HOLD, #428), and unless `rs pr verify-approval` "
+            "passes on the current head, then pins the merge to that SHA (#417)"
         ),
     )
     pr_merge_cmd.add_argument("--repo", required=True)
@@ -2616,6 +2650,12 @@ def main(argv: list[str] | None = None) -> int:
     global _CURRENT_ARGV
     _CURRENT_ARGV = list(argv) if argv is not None else sys.argv[1:]
     _seed_env_for_parsed_mode(ns)
+
+    from .readonly_guard import enforce as _enforce_read_only
+
+    refused = _enforce_read_only(ns)
+    if refused is not None:
+        return refused
 
     if ns.mode == "create":
         repo_name_hint = (
@@ -4502,11 +4542,52 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.pr_command == "merge":
+            hold = active_merge_hold()
+            if hold is not None:
+                print(merge_hold_refusal(hold), file=sys.stderr)
+                return 1
             approval = _check_approval(target_repo, ns.pr_number, token, sha=None)
             if not approval.ok:
                 print(f"merge {approval.line()}", file=sys.stderr)
                 return 1
             print(approval.line())
+            # #434: CI green and every review thread SOP-complete, at the same head.
+            sha = approval.sha or ""
+            if not sha:
+                print(
+                    "merge refused: no head sha from the approval check",
+                    file=sys.stderr,
+                )
+                return 1
+            cp_ci = commit_checks(target_repo, sha, token)
+            runs = parse_json_list(cp_ci.stdout) if cp_ci.returncode == 0 else None
+            if runs is None:
+                reason = cp_ci.stderr.strip() or "could not read CI runs"
+                print(f"merge refused: CI: {reason}", file=sys.stderr)
+                return 1
+            ci = evaluate_ci(runs, sha)
+            if not ci.ok:
+                print(f"merge {ci.line('CI at ' + sha[:12])}", file=sys.stderr)
+                return 1
+            print(ci.line("CI at " + sha[:12]))
+            owner, _, repo_name = target_repo.partition("/")
+            cp_sop = pr_check_sop(owner, repo_name, ns.pr_number, token)
+            threads = parse_json_list(cp_sop.stdout) if cp_sop.returncode == 0 else None
+            if threads is None:
+                reason = cp_sop.stderr.strip() or "could not read review threads"
+                print(f"merge refused: check-sop: {reason}", file=sys.stderr)
+                return 1
+            sop = evaluate_sop(threads)
+            if not sop.ok:
+                print(f"merge {sop.line('check-sop')}", file=sys.stderr)
+                return 1
+            print(sop.line("check-sop"))
+            # #446: last step before the merge, so the audit sees the freshest checks.
+            audit = run_audit_gate(target_repo, ns.pr_number)
+            if not audit.ok:
+                print(audit.line(), file=sys.stderr)
+                return 1
+            print(audit.line())
             cp = pr_merge(
                 target_repo,
                 ns.pr_number,
@@ -4539,7 +4620,12 @@ def main(argv: list[str] | None = None) -> int:
                 for r in runs:
                     status = r.get("status", "?")
                     conclusion = r.get("conclusion") or status
-                    print(f"  {r.get('name', '?')}: {conclusion}")
+                    url = (
+                        f"  {r['html_url']}"
+                        if r.get("source") == "actions" and r.get("html_url")
+                        else ""
+                    )
+                    print(f"  {r.get('name', '?')}: {conclusion}{url}")
             return 0
 
         if ns.pr_command == "annotations":

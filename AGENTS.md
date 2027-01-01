@@ -42,6 +42,21 @@ The `issue`, `pr`, `branch` and `label` commands pick the token from the owner i
 
 So an owner token in your shell beats a generic `GH_TOKEN` in `.env`. This is deliberate: the `.env` token is usually scoped to a different owner and would get a 401/403. If nothing resolves, rs names the variable to set (e.g. `GITHUB_TOKEN_ENKITHOTH`) and exits without calling GitHub. Token values are never printed.
 
+### GitHub App tokens (`ghs_`) are read-only
+
+A GitHub App installation token (it starts with `ghs_`) is minted for a reviewer bot so it can read checks and reviews through rs. rs never writes with one. Two layers enforce this (`src/repo_scaffold/readonly_guard.py`):
+
+1. **Command allowlist.** If any token variable rs reads (`GH_TOKEN`, `GITHUB_TOKEN`, `github_token`, `GH_TOKEN_<OWNER>`, `GITHUB_TOKEN_<OWNER>`) holds a `ghs_` value, rs runs only these commands and refuses everything else with exit code 2 before any network call:
+   - `pr list`, `pr view`, `pr template`, `pr checks`, `pr annotations`, `pr review-threads`, `pr reviews`, `pr list-comments`, `pr check-sop`, `pr wait`, `pr verify-approval`
+   - `issue view`, `issue list`, `issue template`
+   - `label list`
+   - `project list`, `project view`, `project items`
+2. **HTTP layer.** With a `ghs_` token, only `GET`/`HEAD` REST calls and GraphQL documents that are plain queries go out. A GraphQL document is refused if its raw text contains the word `mutation` or `subscription` anywhere (also inside comments or in a second operation), so field names such as `viewerSubscription` still read but a hidden write cannot slip through.
+
+**`.env` files count too.** For any command that is not on the allowlist, rs also opens the `.env` in the current directory and the `.env` of every `--path` checkout the command targets (`auth configure --path`, `workspace configure-auth --path`, `repo pull --path`, ...). If one of them holds a `ghs_` token, the command is refused before anything is written, including local writes such as git credential setup. A token resolved later (for example from a target checkout's `.env` during `repo pull`/`repo clone`) is checked again at the moment it is resolved.
+
+Refusals name the variable and the file, never the token value. Use a PAT (classic or fine-grained) for every write.
+
 ### A token is the only credential
 
 Every GitHub operation authenticates with `GH_TOKEN`/`GITHUB_TOKEN` against the REST and
@@ -58,6 +73,22 @@ run on `gh`'s stored credentials. Remote deletion now requires:
 
 `delete` resolves and validates the token up front and fails before deleting anything if
 it is missing or rejected. `delete --local-only` touches no remote and needs no token.
+
+### Check runs on enkithoth need `GITHUB_TOKEN_CHECKS_READ` (#440)
+
+Fine-grained PATs can't read check runs on private repos; GitHub allows only GitHub App
+tokens there. So for `enkithoth/*` repos, every check-runs read (`pr checks`, `pr wait`,
+`pr annotations`, `pr verify-approval`, and through it `pr merge`) uses
+`GITHUB_TOKEN_CHECKS_READ` instead of `GH_TOKEN`:
+
+- It is a token from Rook's GitHub App that can only read checks, on `agents` and `o14y`.
+  It lasts one hour and is renewed every 30 minutes. A bot gets a new value on its next turn.
+- Nothing else uses it: the PR head, contents and the merge itself stay on `GH_TOKEN`.
+- Missing, expired (401) or refused (403): `rs` refuses with a one-line error that names
+  `GITHUB_TOKEN_CHECKS_READ`. There is no fallback to `GH_TOKEN` and no Actions-runs
+  fallback, so a missing token never looks like "checks passed".
+- Other owners work as before: `GH_TOKEN` reads check runs, and `pr checks`/`pr wait` fall
+  back to Actions runs on a 403 (#425).
 
 ---
 
@@ -269,14 +300,16 @@ poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update  --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT" | --body-file F]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
-poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); fails closed
-poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]  # exit 0 only if the PR head has a completed+success rook-approved CHECK RUN from App 5973496 (#417); one-line refusal: missing / wrong app / not success / in progress / head moved / API error / config error. Needs Checks: Read (a token without it gets `API error: 403: token lacks Checks read`); on `enkithoth/*` it reads checks with `GITHUB_TOKEN_CHECKS_READ` and refuses if that is missing or expired (#440); fails closed
+poetry run repo-scaffold pr checks  --repo OWNER/REPO --pr-number N [--json]  # 403 without Checks: Read -> Actions runs only, no app checks (#425); enkithoth/* uses GITHUB_TOKEN_CHECKS_READ and refuses instead (#440)
 poetry run repo-scaffold pr status  --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]  # commit status; never satisfies an App-pinned check such as rook-approved; refuses --context rook-approved without --allow-gate-context (gate test only)
 poetry run repo-scaffold pr wait    --repo OWNER/REPO --pr-number N [--interval 30] [--timeout 1800]
 ```
 
 `pr wait` polls until all checks pass (exit 0), any check fails (exit 1), or the timeout
 is reached (exit 2, default 30 min). Use it to block an agent loop on CI.
+
+**Without Checks: Read (#425).** Not for `enkithoth/*`: there `GITHUB_TOKEN_CHECKS_READ` reads check runs and a 403 refuses (#440, see "Check runs on enkithoth"). Elsewhere, if the token gets 403 from the check-runs API, `pr checks` and `pr wait` print a one-line stderr note and fall back to GitHub Actions workflow runs at the head SHA (every page, latest run per workflow; fails closed past 1,000 runs). That view covers Actions workflows ONLY: app check runs such as `rook-approved` are not in it, so exit 0 from `pr wait` then means "Actions passed", not "every check passed". Always confirm the gate separately with `pr verify-approval` (needs Checks: Read; fails closed).
 
 **Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
 check the body against the target repo's issue/PR templates *before* any write to GitHub.
@@ -299,6 +332,51 @@ and the newest run by `completed_at` wins, so Rook revokes a pass with a newer f
 An incomplete run refuses. Pass `--sha` to pin the SHA you reviewed or will install; any other
 head refuses with `head moved`. `pr merge` runs the same check first (`merge refused: ...` on
 failure) and sends `sha=<verified head>` so GitHub rejects the merge (409) if the head moves.
+
+**CI and review-thread gate (#434).** After the approval check, `pr merge` also refuses unless,
+at that same verified head SHA:
+1. **CI is green.** The latest run of every check (except `rook-approved`, checked above) is
+   completed with success, skipped or neutral. Refuses if any run is red or unfinished, if no CI
+   ran at all, or if the check list is longer than one page (it never judges a partial list).
+2. **`pr check-sop` is clean.** Every review thread is replied ("Fixed in <hash>. ..."),
+   resolved and +1'd.
+Any of this data being unreadable refuses (fail closed). Order: merge hold, approval, CI,
+check-sop, Rook audit, then the SHA-pinned merge. This only binds merges made through rs; on a private
+repo whose plan has no rulesets (see `check rules` UNPROTECTED) the GitHub UI can still merge.
+
+**Rook audit gate (#446).** Last step before the merge call: `pr merge` runs
+`python3 -I $RS_ROOK_AUDIT_SCRIPT --rook-user <Rook> --gate --discord-token-var
+$RS_ROOK_AUDIT_DISCORD_VAR --pr <owner/repo>#<n>` (enkithoth/agents `rook-check-audit.py`,
+agents#191). It flags any `rook-approved` check that Rook didn't post in his ledger. Only exit 0
+merges; exit 1 or 2, a timeout (300 s) or an OSError refuses (`merge refused: rook audit: ...`,
+exit 1, nothing sent). Every merger must set:
+1. **`RS_ROOK_AUDIT_SCRIPT`**: the absolute path to `shared/scripts/rook-check-audit.py` in a
+   worktree pinned to a reviewed agents commit (e.g. `~/worktrees/agents-rook-audit`). There is
+   **no default**: never the shared Dropbox checkout, never a fetch from `main`. The pin moves
+   only on purpose, after a gate change merges with Rook's check. Unset, relative or missing
+   refuses.
+2. **`RS_ROOK_AUDIT_DISCORD_VAR`**: the NAME of the merger's own bot Discord token variable
+   (e.g. `CLAWDIUS_DISCORD_BOT_TOKEN`); rs never picks one. Unset or not a valid name refuses.
+The script also needs `GITHUB_TOKEN_ENKITHOTH` (PR reads) and `GITHUB_TOKEN_CHECKS_READ`
+(check runs). Check a setup with the gate alone:
+`python3 -I "$RS_ROOK_AUDIT_SCRIPT" --gate --discord-token-var "$RS_ROOK_AUDIT_DISCORD_VAR" --pr OWNER/REPO#N`
+(must print `rook-gate: OK, ...` and exit 0). A pin check (worktree at its commit, no local edits)
+is a follow-up under enkithoth/agents#186.
+
+**Merge hold (#428).** `pr merge` also refuses while a merge-hold file exists, and it checks
+this before the approval gate. rs uses the first of these as an absolute path, never relative
+to the cwd:
+1. `$RS_MERGE_HOLD_FILE` (one explicit file, mainly for tests)
+2. `$AGENTS_ROOT/shared/MERGE-HOLD`
+3. `/mnt/cloud_drives/Dropbox/Projects/Software/agents/shared/MERGE-HOLD` (the default agents
+   checkout on workpony)
+
+Nothing needs to be set for the hold to work: with neither env var set, rs uses the default
+path. It fails closed. A relative path, an agents root that isn't a readable directory, or any
+error except "file not found" while checking the file counts as a hold. **To turn the hold on**,
+create the file, with a line saying why and until when (rs prints it in the refusal). **To lift
+it**, delete the file. This only stops merges made through rs: the GitHub UI or a raw API call
+can still merge.
 
 ### Docker containers
 
@@ -398,10 +476,14 @@ poetry run repo-scaffold check rules --repo OWNER/REPO
 # Outcomes for check rules / check settings and the check half of sync rules:
 #   PASS <check>      verified OK
 #   DRIFT <check>: <detail>   verified drift
-#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (403, e.g.
-#                     rulesets on a private personal repo without GitHub Pro; an unexpected
-#                     404; a network error; a bad response). Never reported as PASS.
-# Exit codes: 0 all checks pass, 1 drift found, 3 at least one check could not be verified.
+#   FAIL <check>: UNPROTECTED: ...   GitHub's plan refuses rulesets/branch protection on this
+#                     private repo ("Upgrade to GitHub Pro/Team" 403 on listing rulesets), so
+#                     nothing gates merges. Counts as drift: exit 1, not 3 (#434). The legacy
+#                     branch-protection read then prints SKIP instead of a second error.
+#   UNKNOWN <check>: could not verify: <reason>   the data could not be read (any other 403,
+#                     e.g. a token scope; an unexpected 404; a network error; a bad
+#                     response; a ruleset detail read failing after a good list). Never PASS.
+# Exit codes: 0 all checks pass, 1 drift or UNPROTECTED found, 3 at least one check could not be verified.
 # 3 outranks 1: any UNKNOWN exits 3 even when drift was also found, so CI never treats a
 # partly unread repo as clean. Treat exit 3 as "fix access or check by hand", not as drift.
 
