@@ -29,7 +29,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple, TextIO
@@ -290,12 +290,15 @@ def _linked_git_dirs(common: Path) -> list[Path]:
     return sorted(d for d in linked.iterdir() if d.is_dir() and not d.is_symlink())
 
 
-def _submodule_git_dirs(common: Path) -> list[Path]:
+def _submodule_git_dirs(
+    common: Path, onerror: Callable[[OSError], None] | None = None
+) -> list[Path]:
     """Every folder under `modules/` that can hold a submodule's git dir. Submodules of
-    a linked worktree sit in that worktree's own git dir."""
+    a linked worktree sit in that worktree's own git dir. A folder that can't be read
+    is left out, unless `onerror` does something about it."""
     found: list[Path] = []
     for base in [common, *_linked_git_dirs(common)]:
-        for root, dirs, _ in os.walk(base / "modules"):
+        for root, dirs, _ in os.walk(base / "modules", onerror=onerror):
             dirs[:] = [d for d in dirs if d not in {"objects", "refs", "logs", "hooks"}]
             found.append(Path(root))
     return found

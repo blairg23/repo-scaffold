@@ -623,6 +623,9 @@ poetry run repo-scaffold repo pull --path DIR
 # each entry in the file it came from, which can be an included file outside the repo.
 # Afterwards git may need `auth configure` to sign in. With --all, repos with no local
 # checkout are skipped, not failed.
+# Limits: a nested repo with its own .git folder isn't scanned (repos/*/*/.bare is). A
+# token with no known format is only found in the sign-in part of a URL or in an
+# authorization header, so not in another header (PRIVATE-TOKEN:) or inside an alias.
 poetry run repo-scaffold check credentials --repo OWNER/REPO [--repos a,b | --all] [--fix]
 
 # Archive a repo (read-only; reversible via the GitHub UI)

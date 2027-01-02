@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -43,8 +44,10 @@ _URL = re.compile(
     r"^(?P<scheme>[a-z][a-z0-9+.-]*://)(?P<userinfo>[^/?#]*)@(?P<rest>.*)$",
     re.IGNORECASE | re.DOTALL,
 )
+_WEB = ("http://", "https://")
 # GitHub tokens from before April 2021 have no prefix: 40 hex digits.
 _OLD_TOKEN = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
+_MAX_GITHUB_USERNAME = 39
 _EXTRAHEADER_KEY = re.compile(r"^http\.(.*\.)?extraheader$", re.DOTALL)
 _AUTHORIZATION = re.compile(r"authorization\s*:", re.IGNORECASE)
 
@@ -99,7 +102,10 @@ def url_has_secret(url: str) -> bool:
     if not match:
         return False
     user, _, secret = match["userinfo"].partition(":")
-    return bool(secret) or _is_token(user)
+    web = match["scheme"].lower() in _WEB
+    # Too long for a username, so it is a token, also one in a format we don't know.
+    too_long = web and len(unquote(user)) > _MAX_GITHUB_USERNAME
+    return bool(secret) or too_long or _is_token(user)
 
 
 def strip_url_secret(url: str) -> str:
@@ -113,7 +119,7 @@ def strip_url_secret(url: str) -> str:
     if not match:
         return url
     user = match["userinfo"].partition(":")[0]
-    web = match["scheme"].lower() in ("http://", "https://")
+    web = match["scheme"].lower() in _WEB
     keep = "" if web or not user or _is_token(user) else f"{user}@"
     return f"{match['scheme']}{keep}{match['rest']}"
 
@@ -200,6 +206,12 @@ def _git_config_entries(config_path: Path) -> list[tuple[Path, str, str]]:
     return entries
 
 
+def _unreadable(error: OSError) -> None:
+    """For os.walk. A folder that isn't there is fine, one we can't read is not."""
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def _git_dir(repo_dir: Path) -> Path | None:
     """The folder that holds the repo's config, or None when this isn't a repo."""
     dot_git = repo_dir / ".git"
@@ -216,15 +228,30 @@ def _git_dir(repo_dir: Path) -> Path | None:
     return None
 
 
+def _require_access(folders: Iterable[Path]) -> None:
+    """Without this a config we may not see would look like one that isn't there."""
+    for folder in folders:
+        if not os.access(folder, os.R_OK | os.X_OK):
+            raise ConfigReadError(f"no permission to read {folder}")
+
+
 def _git_dirs(repo_dir: Path) -> list[Path]:
     """Every git dir of this checkout: its own, those of its linked worktrees and
     submodules, and the same for any bare clone repo-scaffold keeps under
     repos/<owner>/<name>/.bare, which is where the first instance was found."""
+    _require_access([repo_dir])
+    for pattern in ("repos", "repos/*", "repos/*/*"):  # glob skips what it can't read
+        _require_access(d for d in repo_dir.glob(pattern) if d.is_dir())
     roots = [_git_dir(repo_dir), *sorted(repo_dir.glob("repos/*/*/.bare"))]
     found: list[Path] = []
-    for root in roots:
-        if root is not None:
-            found += [root, *_linked_git_dirs(root), *_submodule_git_dirs(root)]
+    for root in filter(None, roots):
+        _require_access([root])
+        found += [
+            root,
+            *_linked_git_dirs(root),
+            *_submodule_git_dirs(root, onerror=_unreadable),
+        ]
+    _require_access(found)
     return list(dict.fromkeys(found))
 
 
@@ -251,7 +278,8 @@ def _finding(source: Path, key: str, value: str) -> CredentialFinding | None:
             manual = "the token is not in the sign-in part of the URL"
     elif _EXTRAHEADER_KEY.match(key) and _AUTHORIZATION.search(value):
         pass
-    elif _has_token(value):
+    elif _has_token(value) or url_has_secret(value):
+        # Such as branch.<name>.remote, where `git push -u <url>` stores the whole URL.
         manual = "rs does not know what this setting is for"
     else:
         return None
@@ -290,7 +318,11 @@ def _scan(
             findings += [f for f in scan_git_config(path) if f not in findings]
         except ConfigReadError as exc:
             errors.append(str(exc))
-    return findings + _stored_credentials(git_dirs), errors
+    try:
+        findings += _stored_credentials(git_dirs)
+    except OSError as exc:
+        errors.append(f"could not read {exc.filename}")
+    return findings, errors
 
 
 def check_repository_credentials(
@@ -318,6 +350,9 @@ def check_repository_credentials(
         git_dirs = _git_dirs(repo_dir)
     except ConfigReadError as exc:
         summary.errors.append(str(exc))
+        return summary
+    except OSError as exc:
+        summary.errors.append(f"could not read {exc.filename}")
         return summary
     summary.scanned = _config_paths(git_dirs)
     if not summary.scanned:

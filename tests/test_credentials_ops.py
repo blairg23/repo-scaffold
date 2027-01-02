@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -585,3 +587,65 @@ def test_all_skips_missing_checkouts_and_reads_git_env_from_no_one(
     monkeypatch.setattr(cli, "_resolve_repo_targets", lambda ns: (targets, None))
 
     assert cli.main(["check", "credentials", "--all"]) == 0
+
+
+# --- Rook's review of 2027-01-02 ---
+
+UNKNOWN = "xy-Z9." * 20  # a token in a format nobody knows
+
+
+@pytest.mark.parametrize(
+    "key", ["branch.main.remote", "remote.pushDefault", "lfs.url", "http.proxy"]
+)
+@pytest.mark.parametrize("userinfo", [f"x-access-token:{UNKNOWN}", UNKNOWN])
+def test_sign_in_in_any_url_setting_is_found(
+    repo: Path, key: str, userinfo: str
+) -> None:
+    _git("config", key, f"https://{userinfo}@github.com/o/r.git", cwd=repo)
+
+    (finding,) = _check(repo, fix=True).remaining
+
+    assert finding.key == key.lower()
+    assert finding.detail == "https://<REDACTED>@github.com/o/r.git"
+
+
+def test_username_length_decides_only_for_web_urls() -> None:
+    assert not url_has_secret(f"https://{'z' * 39}@github.com/o/r.git")
+    assert url_has_secret(f"https://{'z' * 40}@github.com/o/r.git")
+    assert not url_has_secret(f"ssh://{'z' * 40}@host/o/r.git")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="needs file permissions that count",
+)
+@pytest.mark.parametrize("mode", [0o000, 0o400])
+@pytest.mark.parametrize(
+    "folder",
+    [".", ".git", ".git/modules", ".git/modules/a", "repos", "repos/o/r/.bare"],
+)
+def test_unreadable_folder_is_an_error_and_all_carries_on(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: str,
+    mode: int,
+) -> None:
+    for d in (".git/modules/a", "repos/o/r/.bare"):
+        (repo / d).mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git("init", "-q", ".", cwd=other)
+    targets = [("o/locked", repo), ("o/other", other)]
+    monkeypatch.setattr(cli, "_resolve_repo_targets", lambda ns: (targets, None))
+
+    (repo / folder).chmod(mode)
+    try:
+        assert cli.main(["check", "credentials", "--all"]) == 1
+    finally:
+        (repo / folder).chmod(0o755)
+
+    shown = capsys.readouterr()
+    assert "ERROR o/locked" in shown.err
+    assert "PASS  o/other" in shown.out and "o/locked" not in shown.out
