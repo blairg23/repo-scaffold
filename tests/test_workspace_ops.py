@@ -525,6 +525,7 @@ def test_copy_leaves_github_tokens_behind(tmp_path: Path) -> None:
         tmp_path / "src",
         {
             ".env": f"A=1\r\nGH_TOKEN={FAKE}\r\nexport GITHUB_TOKEN_ACME=x\r\n"
+            f"GH_TOKEN_ACME=old1\r\ngithub_token=old2\r\nGITHUB_TOKEN=old3\r\n"
             f"# old {FAKE}\r\nGITHUB_TOKENS_DIR=d\r\nB=\xe9\r\n",
             ".env.local": "LOCAL=1\nGH_TOKEN=\n",
             "secrets.json": f'{{"t": "{FAKE}"}}',

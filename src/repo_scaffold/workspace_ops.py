@@ -80,7 +80,7 @@ def _is_config_filename(name: str) -> bool:
 
 
 _TOKEN_LINE = re.compile(
-    r"\s*(?:export\s+)?(?:GH_TOKEN|GITHUB_TOKEN(?:_\w+)?)\s*=\s*[^\s#]", re.IGNORECASE
+    r"\s*(?:export\s+)?(?:GH|GITHUB)_TOKEN(?:_\w+)?\s*=\s*[^\s#]", re.IGNORECASE
 )
 
 
