@@ -7,7 +7,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
 _GITHUB_API = "https://api.github.com"
 _DEVICE_AUTH_URL = "https://github.com/login/device/code"
@@ -116,18 +115,10 @@ def prompt_for_token(client_id: str | None) -> str:
         " (set GITHUB_CLIENT_ID in .env to enable browser-based auth): "
     ).strip()
     if not token:
-        raise RuntimeError("No token provided. Set GH_TOKEN in .env and retry.")
+        raise RuntimeError(
+            "No token provided. Set GH_TOKEN in the environment and retry."
+        )
     return token
-
-
-def upsert_env_var(key: str, value: str, path: Path) -> None:
-    """Write or update KEY=value in the .env file at *path*."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-    prefix = f"{key}="
-    updated = [line for line in existing if not line.startswith(prefix)]
-    updated.append(f"{key}={value}")
-    path.write_text("\n".join(updated) + "\n", encoding="utf-8")
 
 
 def discover_repos(token: str, org: str | None = None) -> list[str]:

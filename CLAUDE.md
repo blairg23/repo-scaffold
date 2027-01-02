@@ -356,6 +356,15 @@ as `?`). `--json` output escapes non-ASCII and is unaffected. See README "Output
 ## GitHub auth
 Token lives in `.env` as `GH_TOKEN`. Commands pick it up automatically via `_seed_env_from_dotenv`.
 
+`rs` doesn't write a GitHub token to a file by itself (#366):
+
+- `repo discover` uses a token typed at the prompt for that run only.
+- `workspace create --env-source DIR` copies `.env` files without their GitHub token
+  lines, and doesn't copy any other file that has a GitHub token in it. Set `GH_TOKEN` or
+  `GITHUB_TOKEN_<OWNER>` in the environment for work in the new worktree.
+  The limit: a token without a known prefix (`ghp_` and the like) is only caught in `.env`
+  files, as the value of `GH_TOKEN` or `GITHUB_TOKEN`, with or without an owner behind it.
+
 Owner-specific tokens (`GH_TOKEN_<OWNER>` / `GITHUB_TOKEN_<OWNER>`) and their precedence over a `.env` `GH_TOKEN` for `issue`/`pr`/`branch`/`label`: see AGENTS.md "Owner-specific tokens".
 
 A GitHub App token (`ghs_`) makes rs read-only: only the read commands on the allowlist run, the HTTP layer sends only GET/HEAD and GraphQL queries (any document containing `mutation`/`subscription` is refused), and a `ghs_` token in the cwd `.env` or a `--path` checkout's `.env` blocks every non-read command, local writes included. Refusals name the variable, never the value. Full list: AGENTS.md "GitHub App tokens (`ghs_`) are read-only"; code: `readonly_guard.py`.

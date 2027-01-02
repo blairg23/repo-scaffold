@@ -6,7 +6,6 @@ import io
 import json
 import time
 import urllib.error
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -127,35 +126,6 @@ class TestDeviceFlowAuth:
 
         with pytest.raises(RuntimeError, match="timed out"):
             discover_ops.device_flow_auth("cid")
-
-
-class TestUpsertEnvVar:
-    def test_creates_new_file(self, tmp_path: Path) -> None:
-        env_file = tmp_path / ".env"
-        discover_ops.upsert_env_var("GH_TOKEN", "tok123", env_file)
-        assert "GH_TOKEN=tok123" in env_file.read_text()
-
-    def test_appends_to_existing(self, tmp_path: Path) -> None:
-        env_file = tmp_path / ".env"
-        env_file.write_text("FOO=bar\n")
-        discover_ops.upsert_env_var("GH_TOKEN", "tok123", env_file)
-        content = env_file.read_text()
-        assert "FOO=bar" in content
-        assert "GH_TOKEN=tok123" in content
-
-    def test_replaces_existing_key(self, tmp_path: Path) -> None:
-        env_file = tmp_path / ".env"
-        env_file.write_text("GH_TOKEN=old\nFOO=bar\n")
-        discover_ops.upsert_env_var("GH_TOKEN", "new", env_file)
-        content = env_file.read_text()
-        assert "GH_TOKEN=new" in content
-        assert "GH_TOKEN=old" not in content
-        assert "FOO=bar" in content
-
-    def test_creates_parent_dirs(self, tmp_path: Path) -> None:
-        env_file = tmp_path / "nested" / "dir" / ".env"
-        discover_ops.upsert_env_var("KEY", "val", env_file)
-        assert env_file.exists()
 
 
 class TestDiscoverRepos:

@@ -28,6 +28,15 @@ cp .env.example .env
 # Edit .env and set GH_TOKEN=<your-token>
 ```
 
+`rs` doesn't write a GitHub token to a file by itself (#366):
+
+- `repo discover` uses a token typed at the prompt for that run only.
+- `workspace create --env-source DIR` copies `.env` files without their GitHub token
+  lines, and doesn't copy any other file that has a GitHub token in it. Set `GH_TOKEN` or
+  `GITHUB_TOKEN_<OWNER>` in the environment for work in the new worktree.
+  The limit: a token without a known prefix (`ghp_` and the like) is only caught in `.env`
+  files, as the value of `GH_TOKEN` or `GITHUB_TOKEN`, with or without an owner behind it.
+
 ### Owner-specific tokens (several GitHub owners)
 
 A fine-grained PAT only covers one resource owner. When you work across several owners, give each one its own token, named after the owner: upper-case it and turn every character outside `A-Z0-9` into `_`.
@@ -267,7 +276,7 @@ docker exec -it repo-scaffold-dev bash
 ```
 
 The entire project root is bind-mounted read-write at `/workspace`, so `.env` is
-readable and writable (required for `repo discover` to save `GH_TOKEN`).
+readable and writable. `rs` doesn't write a GitHub token to it, see #366 above.
 
 ---
 
