@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unittest import mock
 
 import repo_scaffold.cli as cli_module
 from repo_scaffold.backlog_ops import BacklogApplySummary, IssueDetail
@@ -25,6 +26,13 @@ def _isolate_cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("GITHUB_TICKETS_DIR", raising=False)
     monkeypatch.delenv("github_tickets_dir", raising=False)
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _pass_body_template_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover CLI plumbing with placeholder bodies; the body/template
+    gate itself (#359) is exercised for real in tests/test_body_validation.py."""
+    monkeypatch.setattr("repo_scaffold.cli.gate_body", lambda *, body, **_kw: (body, 0))
 
 
 def test_init_mode_supports_legacy_root_invocation(tmp_path: Path) -> None:
@@ -81,6 +89,41 @@ def test_seed_env_from_dotenv_promotes_project_token_when_gh_token_is_placeholde
     cli_module._seed_env_from_dotenv(env_file)
 
     assert cli_module.os.environ["GH_TOKEN"] == "ghp_project_real_token"
+
+
+def test_seed_env_from_dotenv_promotes_lowercase_repo_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS#409 review: the lowercase .env keys must still map to GITHUB_ORG/REPO and GH_REPO."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "github_org=acme\ngithub_repo=widgets\ngithub_full_repo=acme/widgets\n"
+        "github_project_title=Board\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "GITHUB_ORG",
+        "GITHUB_REPO",
+        "GH_REPO",
+        "GITHUB_REPOSITORY",
+        "GITHUB_PROJECT_TITLE",
+        "github_org",
+        "github_repo",
+        "github_full_repo",
+        "github_project_title",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("repo_scaffold.github_api.DOTENV_SEEDED_KEYS", set())
+
+    # _seed_env_from_dotenv writes os.environ directly; patch.dict undoes every key it adds.
+    with mock.patch.dict(cli_module.os.environ):
+        cli_module._seed_env_from_dotenv(env_file)
+        seeded = dict(cli_module.os.environ)
+
+    assert seeded["GITHUB_ORG"] == "acme"
+    assert seeded["GITHUB_REPO"] == "widgets"
+    assert seeded["GH_REPO"] == "acme/widgets"
+    assert seeded["GITHUB_PROJECT_TITLE"] == "Board"
 
 
 def test_init_defaults_name_and_languages(
@@ -2062,7 +2105,7 @@ def test_issue_list(
             args=[], returncode=0, stdout=json.dumps(issues), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "list", "--repo", "acme/repo"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -2083,7 +2126,7 @@ def test_issue_create(
             }
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "create", "--repo", "acme/repo", "--title", "New bug"])
     assert rc == 0
     assert "#10" in capsys.readouterr().out
@@ -2101,7 +2144,7 @@ def test_issue_close(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "close", "--repo", "acme/repo", "--issue-number", "5"])
     assert rc == 0
     assert "closed" in capsys.readouterr().out
@@ -2117,7 +2160,7 @@ def test_issue_comment(
             {"html_url": "https://github.com/acme/repo/issues/5#comment-1"}
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2146,7 +2189,7 @@ def test_issue_label(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         ["issue", "label", "--repo", "acme/repo", "--issue-number", "5", "--add", "bug"]
     )
@@ -2166,7 +2209,7 @@ def test_issue_assign(
             args=[], returncode=0, stdout="{}", stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2199,7 +2242,7 @@ def test_issue_delete(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "delete", "--repo", "acme/repo", "--issue-number", "7"])
     assert rc == 0
     assert "deleted" in capsys.readouterr().out
@@ -2217,7 +2260,7 @@ def test_issue_delete_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="Not found"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "delete", "--repo", "acme/repo", "--issue-number", "99"])
     assert rc == 1
 
@@ -2243,7 +2286,7 @@ def test_issue_add_sub_issue(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2272,7 +2315,7 @@ def test_issue_add_sub_issue_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="Could not resolve node ID"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(
         [
             "issue",
@@ -2314,7 +2357,7 @@ def test_issue_sync_hierarchy_dry_run(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "sync-hierarchy", "--repo", "acme/repo"])
     out = capsys.readouterr().out
     assert rc == 0
@@ -2334,7 +2377,7 @@ def test_issue_sync_hierarchy_apply_failure_returns_1(
             args=[], returncode=1, stdout="", stderr="boom"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     rc = main(["issue", "sync-hierarchy", "--repo", "acme/repo", "--apply"])
     assert rc == 1
 
@@ -2368,7 +2411,7 @@ def test_pr_list_human_readable(
             args=[], returncode=0, stdout=json.dumps(fake_prs), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "list", "--repo", "acme/repo"])
     assert rc == 0
@@ -2401,7 +2444,7 @@ def test_pr_view_human_readable(
             args=[], returncode=0, stdout=json.dumps(fake_pr), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "view", "--repo", "acme/repo", "--pr-number", "5"])
     assert rc == 0
@@ -2430,7 +2473,7 @@ def test_pr_comment_posts_and_prints_url(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         ["pr", "comment", "--repo", "acme/repo", "--pr-number", "5", "--body", "LGTM"]
@@ -2457,7 +2500,7 @@ def test_pr_react_posts_reaction(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -2494,7 +2537,7 @@ def test_pr_react_error_returns_nonzero(
             stderr="Unprocessable Entity",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -2530,7 +2573,7 @@ def test_pr_resolve_thread(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         ["pr", "resolve-thread", "--repo", "acme/repo", "--thread-id", "PRRT_abc"]
@@ -2563,7 +2606,7 @@ def test_pr_create(
             stderr="",
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(
         [
@@ -2587,10 +2630,24 @@ def test_pr_merge(tmp_path, monkeypatch, capsys) -> None:
     import json
     import subprocess
 
+    from repo_scaffold.approval_ops import ApprovalResult
+
     monkeypatch.chdir(tmp_path)
+    # Approval gate (#417) is covered in test_verify_approval.py; pass it here.
+    monkeypatch.setattr(
+        "repo_scaffold.cli._check_approval",
+        lambda *_a, **_kw: ApprovalResult(
+            ok=True,
+            reason="approved",
+            detail="",
+            sha="a" * 40,
+            check_run_id=1,
+            app_id=5973496,
+        ),
+    )
     monkeypatch.setattr(
         "repo_scaffold.cli.pr_merge",
-        lambda repo, pr_number, token, method="squash": subprocess.CompletedProcess(
+        lambda repo, pr_number, token, method="squash", sha=None: subprocess.CompletedProcess(
             args=[],
             returncode=200,
             stdout=json.dumps(
@@ -3338,7 +3395,7 @@ def test_repo_archive_with_yes_flag_skips_prompt(
 ) -> None:
     import subprocess
 
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.cli.repo_archive",
         lambda repo, token: subprocess.CompletedProcess(
@@ -3890,6 +3947,8 @@ def test_workspace_configure_auth_cli_defaults_to_cwd_on_error(
 def test_workspace_configure_auth_cli_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("repo_scaffold.github_api.DOTENV_SEEDED_KEYS", set())
+    monkeypatch.setenv("GH_TOKEN", "ghp_from_the_caller")
     monkeypatch.setattr(
         "repo_scaffold.auth_ops.configure_auth",
         lambda token, path=None: SimpleNamespace(
@@ -3931,7 +3990,7 @@ def test_pr_check_sop_all_compliant(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "42"])
     assert rc == 0
@@ -3966,7 +4025,7 @@ def test_pr_check_sop_non_compliant_exits_nonzero(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "7"])
     assert rc != 0
@@ -3991,7 +4050,7 @@ def test_pr_check_sop_no_threads(
             args=[], returncode=0, stdout=json.dumps([]), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "1"])
     assert rc == 0
@@ -4013,7 +4072,7 @@ def test_pr_check_sop_api_error(
             args=[], returncode=1, stdout="", stderr="GraphQL error"
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "9"])
     assert rc != 0
@@ -4045,7 +4104,7 @@ def test_pr_check_sop_json_output(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "3", "--json"])
     assert rc == 0
@@ -4080,7 +4139,7 @@ def test_pr_check_sop_json_output_non_compliant_exits_nonzero(
             args=[], returncode=0, stdout=json.dumps(report), stderr=""
         ),
     )
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
 
     rc = main(["pr", "check-sop", "--repo", "acme/repo", "--pr-number", "4", "--json"])
     assert rc == 1
@@ -4108,7 +4167,7 @@ def test_docker_build_base_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_build_base",
         lambda: _docker_ok("Built repo-scaffold-workspace:latest"),
@@ -4125,7 +4184,7 @@ def test_docker_build_base_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_build_base",
         lambda: _docker_err("No Dockerfile found"),
@@ -4142,7 +4201,7 @@ def test_docker_spin_up_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_up",
         lambda repo, branch, token, env_path=None: _docker_ok(
@@ -4161,7 +4220,7 @@ def test_docker_spin_up_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_up",
         lambda repo, branch, token, env_path=None: _docker_err("already exists"),
@@ -4178,7 +4237,7 @@ def test_docker_spin_down_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_down",
         lambda repo, branch: _docker_ok("Removed container: owner-main"),
@@ -4195,7 +4254,7 @@ def test_docker_spin_down_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_spin_down",
         lambda repo, branch: _docker_err("Container not found"),
@@ -4212,7 +4271,7 @@ def test_docker_list_success(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_list",
         lambda repo=None: _docker_ok("running  myrepo-main"),
@@ -4229,7 +4288,7 @@ def test_docker_list_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _: "tok")
+    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _, **_kw: "tok")
     monkeypatch.setattr(
         "repo_scaffold.docker_ops.docker_list",
         lambda repo=None: _docker_err("Failed to list containers"),
@@ -4716,3 +4775,170 @@ def test_init_kind_app_is_default(tmp_path: Path) -> None:
     assert rc == 0
     assert (out_dir / "pyproject.toml").exists()
     assert not (out_dir / ".sops.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# #382: could-not-verify checks exit 3, never look clean
+# ---------------------------------------------------------------------------
+
+
+def _unverified_summary(repo: str) -> SettingsCheckSummary:
+    return SettingsCheckSummary(
+        repo=repo,
+        passed=7,
+        failed=0,
+        skipped=1,
+        drifts=(),
+        unverified=(
+            "managed default-branch ruleset: rulesets read failed: HTTP 403: "
+            "Upgrade to GitHub Pro or make this repository public to enable this "
+            "feature.",
+        ),
+    )
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_returns_3_when_a_check_could_not_be_verified(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+) -> None:
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return _unverified_summary(repo)
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    rc = main(["check", subcommand, "--repo", "acme/repo"])
+    assert rc == 3
+    stdout = capsys.readouterr().out
+    assert "checks unverified: 1" in stdout
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_unverified_wins_over_drift_exit_code(
+    monkeypatch: pytest.MonkeyPatch, subcommand: str
+) -> None:
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(
+            repo=repo,
+            passed=5,
+            failed=2,
+            skipped=1,
+            drifts=("a", "b"),
+            unverified=("legacy branch protection: HTTP 403: nope",),
+        )
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    assert main(["check", subcommand, "--repo", "acme/repo"]) == 3
+
+
+@pytest.mark.parametrize("subcommand", ["rules", "settings"])
+def test_check_returns_3_when_repo_metadata_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+) -> None:
+    from repo_scaffold.create_ops import CouldNotVerifyError
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.resolve_languages_for_repo",
+        lambda _repo_dir, _repo, **_kwargs: [],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        raise CouldNotVerifyError("repository metadata read failed: Not Found")
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    rc = main(["check", subcommand, "--repo", "acme/repo"])
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "could not verify acme/repo" in captured.err
+    assert "PASS" not in captured.out
+
+
+def test_check_clean_output_has_no_unverified_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(repo=repo, passed=8, failed=0, skipped=0, drifts=())
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+
+    assert main(["check", "rules", "--repo", "acme/repo"]) == 0
+    assert "unverified" not in capsys.readouterr().out
+
+
+def test_sync_rules_returns_3_and_skips_apply_when_only_unverified(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_scaffold.registry_ops import RegistryEntry
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.list_registry",
+        lambda: [RegistryEntry(repo="acme/private", local_path="/local/private")],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return _unverified_summary(repo)
+
+    apply_called = False
+
+    def _fake_apply(**_kwargs):
+        nonlocal apply_called
+        apply_called = True
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+    monkeypatch.setattr("repo_scaffold.cli.apply_repository_settings", _fake_apply)
+
+    rc = main(["sync", "rules", "--all"])
+    assert rc == 3
+    assert apply_called is False
+    stdout = capsys.readouterr().out
+    assert "1 could not verify" in stdout
+    assert "could not be verified" in stdout
+
+
+def test_sync_rules_returns_3_after_apply_when_some_checks_unverified(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from repo_scaffold.registry_ops import RegistryEntry
+
+    monkeypatch.setattr(
+        "repo_scaffold.cli.list_registry",
+        lambda: [RegistryEntry(repo="acme/drifted", local_path="/local/drifted")],
+    )
+
+    def _fake_check(*, repo_dir, repo, out, languages=None):
+        return SettingsCheckSummary(
+            repo=repo,
+            passed=6,
+            failed=1,
+            skipped=0,
+            drifts=("merge settings: x",),
+            unverified=("dependabot alerts: HTTP 403: nope",),
+        )
+
+    applied: list[str] = []
+
+    def _fake_apply(*, repo_dir, repo, dry_run, out, warn, languages=None):
+        applied.append(repo)
+
+    monkeypatch.setattr("repo_scaffold.cli.check_repository_settings", _fake_check)
+    monkeypatch.setattr("repo_scaffold.cli.apply_repository_settings", _fake_apply)
+
+    rc = main(["sync", "rules", "--all", "--yes"])
+    assert rc == 3
+    assert applied == ["acme/drifted"]
+    assert "checks unverified: 1" in capsys.readouterr().out

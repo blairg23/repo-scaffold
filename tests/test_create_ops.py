@@ -385,7 +385,11 @@ def test_compare_ruleset_against_baseline_reports_multiple_drifts() -> None:
     assert "pull_request.required_approving_review_count expected 0 got 2" in drifts
     assert any("pull_request.allowed_merge_methods" in item for item in drifts)
     assert any("code_scanning.code_scanning_tools" in item for item in drifts)
-    assert "missing rule: code_quality" in drifts
+    # A missing code_quality rule is drift on every managed ruleset (#403).
+    assert any(
+        d.endswith("missing rule: code_quality") and "repo-scaffold default" in d
+        for d in drifts
+    ), drifts
     assert "missing rule: required_status_checks" in drifts
     assert (
         "copilot_code_review.review_draft_pull_requests expected True got False"
@@ -665,9 +669,21 @@ def test_security_feature_status_and_optional_endpoint_feature_enabled(
         "_api",
         lambda **kwargs: subprocess.CompletedProcess(
             args=["gh", "api"],
-            returncode=1 if kwargs["endpoint"].endswith("/disabled") else 0,
+            returncode=(
+                404
+                if kwargs["endpoint"].endswith("/disabled")
+                else 403 if kwargs["endpoint"].endswith("/forbidden") else 0
+            ),
             stdout="",
-            stderr="not enabled" if kwargs["endpoint"].endswith("/disabled") else "",
+            stderr=(
+                "not enabled"
+                if kwargs["endpoint"].endswith("/disabled")
+                else (
+                    '{"message": "Must have admin rights"}'
+                    if kwargs["endpoint"].endswith("/forbidden")
+                    else ""
+                )
+            ),
         ),
     )
 
@@ -677,6 +693,13 @@ def test_security_feature_status_and_optional_endpoint_feature_enabled(
     assert create_ops._optional_endpoint_feature_enabled(
         repo_dir=Path("/tmp/repo"), env={}, endpoint="/repos/acme/repo/disabled"
     ) == (False, "not enabled")
+    # #382: anything but a 404 means we could not read the setting at all.
+    with pytest.raises(
+        create_ops.CouldNotVerifyError, match="HTTP 403: Must have admin rights"
+    ):
+        create_ops._optional_endpoint_feature_enabled(
+            repo_dir=Path("/tmp/repo"), env={}, endpoint="/repos/acme/repo/forbidden"
+        )
 
 
 def test_ruleset_and_legacy_branch_helpers_cover_error_paths(
@@ -698,7 +721,7 @@ def test_ruleset_and_legacy_branch_helpers_cover_error_paths(
                 args=["gh"], returncode=0, stdout="", stderr=""
             ),
             subprocess.CompletedProcess(
-                args=["gh"], returncode=1, stdout="", stderr="not found"
+                args=["gh"], returncode=1, stdout="", stderr="Branch not found"
             ),
             subprocess.CompletedProcess(
                 args=["gh"], returncode=1, stdout="", stderr="boom"
@@ -879,15 +902,22 @@ def test_enable_code_scanning_default_setup_includes_mapped_languages(
     payload = json.loads(payloads[0])
     assert payload["state"] == "configured"
     assert payload["query_suite"] == "extended"
-    assert sorted(payload["languages"]) == ["go", "javascript-typescript", "python"]
+    # The conftest plan stub models a scaffolded repo (it has workflows), so
+    # CodeQL's actions language rides along (Rook, #406).
+    assert sorted(payload["languages"]) == [
+        "actions",
+        "go",
+        "javascript-typescript",
+        "python",
+    ]
 
 
 def test_enable_code_scanning_default_setup_no_languages_matches_old_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No known languages -> unchanged from the pre-existing behavior, since
-    GitHub's own auto-detection is the only sensible fallback when we don't
-    know the repo's language stack."""
+    """No known stack languages -> only actions (the stub repo has workflows),
+    extended suite. A repo with no workflows and no known languages still
+    gets the bare payload; see test_codeql_default_setup.py."""
     payloads: list[str | None] = []
 
     monkeypatch.setattr(
@@ -911,7 +941,11 @@ def test_enable_code_scanning_default_setup_no_languages_matches_old_payload(
     )
 
     assert payloads[0] is not None
-    assert json.loads(payloads[0]) == {"state": "configured"}
+    assert json.loads(payloads[0]) == {
+        "state": "configured",
+        "languages": ["actions"],
+        "query_suite": "extended",
+    }
 
 
 def test_sync_ruleset_covers_update_create_missing_id_and_api_failure(
@@ -1660,6 +1694,70 @@ def test_check_settings_reports_clean_public_repo(
     assert "check repository settings: acme/repo" in lines
     assert "PASS  managed default-branch ruleset" in lines
     assert "PASS  dependabot version updates" in lines
+
+
+def _settings_without_code_quality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ruleset = json.loads(
+        create_ops._default_branch_ruleset_payload(include_code_quality=False)
+    )
+    ruleset["id"] = 123
+    monkeypatch.setattr(
+        create_ops,
+        "_get_repo_info",
+        lambda **_: {
+            **json.loads(create_ops._repo_patch_payload()),
+            "default_branch": "main",
+            "visibility": "public",
+            "security_and_analysis": {
+                "secret_scanning": {"status": "enabled"},
+                "secret_scanning_push_protection": {"status": "enabled"},
+            },
+        },
+    )
+    monkeypatch.setattr(create_ops, "_list_repo_rulesets", lambda **_: [ruleset])
+    monkeypatch.setattr(
+        create_ops, "_legacy_branch_protection_exists", lambda **_: False
+    )
+    monkeypatch.setattr(
+        create_ops, "_optional_endpoint_feature_enabled", lambda **_: (True, "enabled")
+    )
+
+
+def test_check_settings_missing_code_quality_is_drift_without_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Strict by default (#403): no opt-out, no code_quality rule = drift.
+    _settings_without_code_quality(monkeypatch)
+    lines: list[str] = []
+    summary = create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"), env={}, repo="acme/repo", out=lines.append
+    )
+    assert summary.failed == 1
+    assert summary.drifts == (
+        "managed default-branch ruleset: missing rule: code_quality",
+    )
+    assert not any(line.startswith(("SKIP", "NOTE")) for line in lines)
+
+
+@pytest.mark.parametrize("source", [".repo-scaffold.yml", "--no-code-quality"])
+def test_check_settings_missing_code_quality_opted_out_is_skip(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _settings_without_code_quality(monkeypatch)
+    lines: list[str] = []
+    summary = create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"),
+        env={},
+        repo="acme/repo",
+        out=lines.append,
+        code_quality_opt_out=source,
+    )
+    assert summary.failed == 0
+    assert summary.drifts == ()
+    assert f"SKIP  code_quality: disabled by {source}" in lines
+    assert "PASS  managed default-branch ruleset" in lines
 
 
 def test_check_settings_fetches_ruleset_details_and_accepts_expanded_default_branch(
@@ -3468,3 +3566,436 @@ def test_sync_configs_returns_pr_url_when_drifted(
     )
     assert result.summary.drifted_files != ()
     assert result.pr_url == "https://github.com/acme/repo/pull/10"
+
+
+# ---------------------------------------------------------------------------
+# #382: a failed read must never produce a PASS line
+# ---------------------------------------------------------------------------
+
+_PRO_MESSAGE = (
+    "Upgrade to GitHub Pro or make this repository public to enable this feature."
+)
+
+
+def _api_error(code: int, message: str) -> subprocess.CompletedProcess[str]:
+    body = json.dumps({"message": message, "documentation_url": "https://docs"})
+    return subprocess.CompletedProcess(args=[], returncode=code, stdout="", stderr=body)
+
+
+def _api_ok(payload: object = None) -> subprocess.CompletedProcess[str]:
+    stdout = "" if payload is None else json.dumps(payload)
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+
+
+def _clean_repo_info(visibility: str = "private") -> dict[str, object]:
+    return {
+        **json.loads(create_ops._repo_patch_payload()),
+        "default_branch": "main",
+        "visibility": visibility,
+        "security_and_analysis": {
+            "secret_scanning": {"status": "enabled"},
+            "secret_scanning_push_protection": {"status": "enabled"},
+        },
+    }
+
+
+# Endpoints that answer 200 either way and carry the state in "enabled" (#387).
+_ENABLED_BODY_ENDPOINTS = (
+    "/automated-security-fixes",
+    "/private-vulnerability-reporting",
+)
+
+
+def _install_fake_api(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, subprocess.CompletedProcess[str]],
+    *,
+    visibility: str = "private",
+) -> None:
+    """Route every read through _api; endpoints not overridden succeed cleanly."""
+    ruleset = json.loads(create_ops._default_branch_ruleset_payload())
+    ruleset["id"] = 123
+    monkeypatch.setattr(
+        create_ops, "_get_repo_info", lambda **_: _clean_repo_info(visibility)
+    )
+
+    def _fake_api(*, repo_dir, env, method, endpoint, stdin_text=None):
+        assert method == "GET"
+        for prefix, response in overrides.items():
+            if endpoint.startswith(prefix):
+                return response
+        if endpoint.startswith("/repos/acme/repo/rulesets"):
+            return _api_ok([ruleset])
+        if "/protection" in endpoint:
+            return _api_error(404, "Branch not protected")
+        if endpoint.endswith(_ENABLED_BODY_ENDPOINTS):
+            return _api_ok({"enabled": True})
+        return _api_ok({})
+
+    monkeypatch.setattr(create_ops, "_api", _fake_api)
+
+
+def _run_check(lines: list[str]) -> create_ops.SettingsCheckSummary:
+    return create_ops._check_settings(
+        repo_dir=Path("/tmp/repo"), env={}, repo="acme/repo", out=lines.append
+    )
+
+
+def test_check_settings_all_reads_succeed_has_no_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(monkeypatch, {})
+
+    summary = _run_check(lines)
+
+    assert summary.unverified == ()
+    assert summary.failed == 0
+    assert summary.passed == 8
+    assert summary.skipped == 1
+    assert not any(line.startswith("UNKNOWN") for line in lines)
+    assert "PASS  managed default-branch ruleset" in lines
+
+
+def test_check_settings_plan_gated_rulesets_fail_as_unprotected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #434: a free-plan private repo has no gate at all; that is a FAIL, not UNKNOWN.
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch, {"/repos/acme/repo/rulesets": _api_error(403, _PRO_MESSAGE)}
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  managed default-branch ruleset" not in lines
+    assert (
+        f"FAIL  managed default-branch ruleset: {create_ops.UNPROTECTED_DETAIL}"
+        in lines
+    )
+    assert summary.unverified == ()
+    assert summary.failed == 1
+    assert any("UNPROTECTED" in d for d in summary.drifts)
+    assert "PASS  merge settings" in lines
+    assert summary.passed == 7
+
+
+def test_check_settings_plan_gated_skips_legacy_protection_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/rulesets": _api_error(403, _PRO_MESSAGE),
+            "/repos/acme/repo/branches/main/protection": _api_error(403, _PRO_MESSAGE),
+        },
+    )
+
+    summary = _run_check(lines)
+
+    assert summary.unverified == ()
+    assert summary.failed == 1
+    assert "SKIP  legacy branch protection (plan has none; see UNPROTECTED)" in lines
+
+
+def test_is_plan_gated_error_matches_only_plan_messages() -> None:
+    assert create_ops.is_plan_gated_error(f"HTTP 403: {_PRO_MESSAGE}")
+    assert create_ops.is_plan_gated_error(
+        "HTTP 403: Upgrade to GitHub Team to enable this"
+    )
+    assert not create_ops.is_plan_gated_error("HTTP 403: Resource not accessible")
+    assert not create_ops.is_plan_gated_error("HTTP 404: Not Found")
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [(403, "Resource not accessible by personal access token"), (404, "Not Found")],
+)
+def test_check_settings_ruleset_read_failure_is_unknown_not_pass(
+    monkeypatch: pytest.MonkeyPatch, code: int, message: str
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch, {"/repos/acme/repo/rulesets": _api_error(code, message)}
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  managed default-branch ruleset" not in lines
+    assert not any("managed default-branch ruleset" in d for d in summary.drifts)
+    expected = (
+        "UNKNOWN managed default-branch ruleset: could not verify: "
+        f"rulesets read failed: HTTP {code}: {message}"
+    )
+    assert expected in lines
+    assert len(summary.unverified) == 1
+    assert summary.unverified[0].startswith("managed default-branch ruleset: ")
+    # Checks whose own reads succeeded are unchanged.
+    assert "PASS  merge settings" in lines
+    assert summary.passed == 7
+    assert summary.failed == 0
+
+
+def test_check_settings_ruleset_detail_read_failure_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/rulesets/123": _api_error(403, _PRO_MESSAGE),
+            "/repos/acme/repo/rulesets?": _api_ok(
+                [{"id": 123, "name": "repo-scaffold baseline branch rules"}]
+            ),
+        },
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  managed default-branch ruleset" not in lines
+    assert any(
+        line.startswith("UNKNOWN managed default-branch ruleset: could not verify:")
+        and "ruleset 123 read failed: HTTP 403" in line
+        for line in lines
+    )
+    assert len(summary.unverified) == 1
+
+
+def test_check_settings_ruleset_bad_json_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    bad = subprocess.CompletedProcess(args=[], returncode=0, stdout="<html>", stderr="")
+    _install_fake_api(monkeypatch, {"/repos/acme/repo/rulesets": bad})
+
+    summary = _run_check(lines)
+
+    assert "PASS  managed default-branch ruleset" not in lines
+    assert len(summary.unverified) == 1
+
+
+def test_check_settings_branch_protection_403_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {"/repos/acme/repo/branches/main/protection": _api_error(403, _PRO_MESSAGE)},
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  legacy branch protection cleared" not in lines
+    assert (
+        "UNKNOWN legacy branch protection: could not verify: "
+        f"branch protection read failed: HTTP 403: {_PRO_MESSAGE}"
+    ) in lines
+    assert len(summary.unverified) == 1
+
+
+def test_check_settings_dependabot_403_is_unknown_but_404_stays_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/vulnerability-alerts": _api_error(
+                403, "Resource not accessible by personal access token"
+            ),
+            "/repos/acme/repo/automated-security-fixes": _api_error(404, "Not Found"),
+        },
+    )
+
+    summary = _run_check(lines)
+
+    assert "PASS  dependabot alerts" not in lines
+    assert (
+        "UNKNOWN dependabot alerts: could not verify: "
+        "HTTP 403: Resource not accessible by personal access token"
+    ) in lines
+    # 404 is GitHub's real "feature is off" answer for this endpoint.
+    assert any(line.startswith("DRIFT dependabot security updates") for line in lines)
+    assert summary.failed == 1
+    assert len(summary.unverified) == 1
+
+
+def test_check_settings_network_error_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    net = subprocess.CompletedProcess(
+        args=[], returncode=1, stdout="", stderr="<urlopen error timed out>"
+    )
+    _install_fake_api(monkeypatch, {"/repos/acme/repo/contents/": net})
+
+    summary = _run_check(lines)
+
+    assert "PASS  dependabot version updates" not in lines
+    assert (
+        "UNKNOWN dependabot version updates: could not verify: "
+        "<urlopen error timed out>"
+    ) in lines
+    assert len(summary.unverified) == 1
+
+
+def test_check_settings_repo_info_failure_raises_could_not_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+
+    def _boom(**_kwargs):
+        raise RuntimeError("Not Found")
+
+    monkeypatch.setattr(create_ops, "_get_repo_info", _boom)
+
+    with pytest.raises(create_ops.CouldNotVerifyError, match="Not Found"):
+        _run_check(lines)
+    assert not any(line.startswith("PASS") for line in lines)
+
+
+def test_read_failure_reason_prefers_api_message() -> None:
+    assert (
+        create_ops._read_failure_reason(_api_error(403, _PRO_MESSAGE), fallback="x")
+        == f"HTTP 403: {_PRO_MESSAGE}"
+    )
+    raw = subprocess.CompletedProcess(args=[], returncode=500, stdout="", stderr="oops")
+    assert create_ops._read_failure_reason(raw, fallback="x") == "HTTP 500: oops"
+    empty = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+    assert create_ops._read_failure_reason(empty, fallback="fallback") == "fallback"
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        ("gh: Branch not protected (HTTP 404)", False),
+        ("gh: Branch not found (HTTP 404)", False),
+        ("gh: Not Found (HTTP 404)", None),
+        ("HTTP 404", None),
+    ],
+)
+def test_legacy_protection_bare_not_found_is_unverified(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, expected: bool | None
+) -> None:
+    # Rook #386: only GitHub's specific 404 messages mean "no protection".
+    monkeypatch.setattr(
+        create_ops,
+        "_api",
+        lambda **_k: subprocess.CompletedProcess(
+            args=["gh"], returncode=1, stdout="", stderr=stderr
+        ),
+    )
+    kwargs = dict(repo_dir=Path("/tmp/r"), env={}, repo="a/r", default_branch="main")
+    if expected is None:
+        with pytest.raises(create_ops.CouldNotVerifyError):
+            create_ops._legacy_branch_protection_exists(**kwargs)  # type: ignore[arg-type]
+    else:
+        assert create_ops._legacy_branch_protection_exists(**kwargs) is expected  # type: ignore[arg-type]
+
+
+# --- #387: 200 is not "on" for endpoints that report state in the body ---
+
+_BODY_CHECKS = [
+    ("/repos/acme/repo/automated-security-fixes", "dependabot security updates"),
+    (
+        "/repos/acme/repo/private-vulnerability-reporting",
+        "private vulnerability reporting",
+    ),
+]
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+def test_check_settings_200_enabled_false_is_drift_not_pass(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str
+) -> None:
+    lines: list[str] = []
+    # Real o14y answer, 2026-12-18: HTTP 200 {"enabled": false, "paused": false}.
+    _install_fake_api(
+        monkeypatch,
+        {endpoint: _api_ok({"enabled": False, "paused": False})},
+        visibility="public",
+    )
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" not in lines
+    assert f"DRIFT {label}: enabled: false" in lines
+    assert summary.failed == 1
+    assert summary.unverified == ()
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"paused": False}, {"enabled": "false"}, {"enabled": None}, None, "<html>"],
+    ids=["empty", "no-field", "string", "null", "no-body", "not-json"],
+)
+def test_check_settings_200_without_enabled_field_is_could_not_verify(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str, body: object
+) -> None:
+    lines: list[str] = []
+    response = (
+        subprocess.CompletedProcess(args=[], returncode=0, stdout=body, stderr="")
+        if isinstance(body, str)
+        else _api_ok(body)
+    )
+    _install_fake_api(monkeypatch, {endpoint: response}, visibility="public")
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" not in lines
+    assert (
+        f"UNKNOWN {label}: could not verify: "
+        f"{endpoint} returned 200 without a boolean 'enabled' field"
+    ) in lines
+    assert summary.failed == 0
+    assert len(summary.unverified) == 1
+
+
+@pytest.mark.parametrize(("endpoint", "label"), _BODY_CHECKS)
+def test_check_settings_200_enabled_true_passes(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, label: str
+) -> None:
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch, {endpoint: _api_ok({"enabled": True})}, visibility="public"
+    )
+
+    summary = _run_check(lines)
+
+    assert f"PASS  {label}" in lines
+    assert summary.failed == 0
+    assert summary.unverified == ()
+
+
+def test_status_code_endpoints_still_pass_on_empty_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # vulnerability-alerts (204) and the dependabot.yml contents read carry
+    # their answer in the status code, not an "enabled" field.
+    lines: list[str] = []
+    _install_fake_api(
+        monkeypatch,
+        {
+            "/repos/acme/repo/vulnerability-alerts": _api_ok(),
+            "/repos/acme/repo/contents/": _api_ok({"name": "dependabot.yml"}),
+        },
+    )
+
+    _run_check(lines)
+
+    assert "PASS  dependabot alerts" in lines
+    assert "PASS  dependabot version updates" in lines
+
+
+def test_enabled_from_body_unit() -> None:
+    ep = "/repos/acme/repo/x"
+    assert create_ops._enabled_from_body(
+        '{"enabled": true}', endpoint=ep, field="enabled"
+    ) == (True, "enabled")
+    assert create_ops._enabled_from_body(
+        '{"enabled": false}', endpoint=ep, field="enabled"
+    ) == (False, "enabled: false")
+    with pytest.raises(create_ops.CouldNotVerifyError, match="could not|without"):
+        create_ops._enabled_from_body("", endpoint=ep, field="enabled")

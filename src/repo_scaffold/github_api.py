@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,13 +38,121 @@ def _err(stderr: str, returncode: int = 1) -> subprocess.CompletedProcess[str]:
 
 
 # ---------------------------------------------------------------------------
+# Check-runs read token (#440)
+# ---------------------------------------------------------------------------
+
+# Fine-grained PATs can't read check runs on private repos (only GitHub App
+# tokens can). For these owners and repos, check-run reads use a short-lived,
+# read-only App token from the named variable, and nothing else ever uses it.
+# Every other call (PR head, contents, merge) stays on the normal token.
+CHECKS_READ_TOKEN_ENV = "GITHUB_TOKEN_CHECKS_READ"
+CHECKS_READ_TOKEN_OWNERS = frozenset({"enkithoth"})
+# Single repos whose owner's other repos keep the normal token (#450).
+CHECKS_READ_TOKEN_REPOS = {
+    "blairg23/gemmerclan": "GITHUB_TOKEN_CHECKS_READ_BLAIRG23",
+}
+
+
+def checks_read_token_env(repo: str) -> str | None:
+    """Variable holding the checks-read token for `repo`; None = normal token."""
+    owner, _, name = (part.strip().casefold() for part in repo.partition("/"))
+    if owner in CHECKS_READ_TOKEN_OWNERS:
+        return CHECKS_READ_TOKEN_ENV
+    return CHECKS_READ_TOKEN_REPOS.get(f"{owner}/{name}")
+
+
+def uses_checks_read_token(repo: str) -> bool:
+    return checks_read_token_env(repo) is not None
+
+
+def _checks_token_for(repo: str, token: str) -> str:
+    """Token for a follow-up checks read (e.g. annotations) after checks_rest ran."""
+    env = checks_read_token_env(repo)
+    if env is None:
+        return token
+    return os.environ.get(env, "").strip() or token
+
+
+def checks_rest(
+    repo: str, endpoint: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """GET a check-runs endpoint for `repo` with the right token.
+
+    Where checks_read_token_env names a variable: a missing token is an error
+    (no fallback to the normal token), and a 401/403 names the variable so the
+    caller's refusal says what to fix. Other repos use `token` unchanged.
+    """
+    env = checks_read_token_env(repo)
+    if env is None:
+        return rest("GET", endpoint, token)
+    checks_token = os.environ.get(env, "").strip()
+    if not checks_token:
+        return _err(
+            f"{env} is not set; it is required to read check runs on "
+            + (
+                f"{repo.partition('/')[0]} repos"
+                if env == CHECKS_READ_TOKEN_ENV
+                else repo
+            )
+        )
+    cp = rest("GET", endpoint, checks_token)
+    if cp.returncode in (401, 403):
+        why = {
+            401: "rejected (expired or revoked?)",
+            403: "refused (not installed on this repo?)",
+        }[cp.returncode]
+        return _err(
+            f"{env} was {why}: "
+            + http_error_reason(cp, "no detail").removeprefix(
+                f"HTTP {cp.returncode}: "
+            ),
+            returncode=cp.returncode,
+        )
+    return cp
+
+
+# ---------------------------------------------------------------------------
 # Token resolution
 # ---------------------------------------------------------------------------
 
 
-def resolve_token(env: dict[str, str] | None = None) -> str | None:
+# Keys that cli._seed_env_from_dotenv copied from a .env file into os.environ.
+# A GH_TOKEN in this set came from .env, not from the caller, so it must not
+# beat an owner-specific token from the real environment (RS#365).
+DOTENV_SEEDED_KEYS: set[str] = set()
+
+
+def owner_token_keys(owner: str | None) -> tuple[str, ...]:
+    """Env names holding the fine-grained PAT for one resource owner (RS#365).
+
+    Owner ``enkithoth`` -> ``GITHUB_TOKEN_ENKITHOTH`` / ``GH_TOKEN_ENKITHOTH``.
+    """
+    if not owner:
+        return ()
+    suffix = re.sub(r"[^A-Z0-9]", "_", owner.strip().upper())
+    if not suffix:
+        return ()
+    return (f"GH_TOKEN_{suffix}", f"GITHUB_TOKEN_{suffix}")
+
+
+def owner_of(repo: str | None) -> str | None:
+    """``owner/name`` -> ``owner``; anything else -> None."""
+    if not repo or "/" not in repo:
+        return None
+    owner = repo.split("/", 1)[0].strip()
+    return owner or None
+
+
+def resolve_token(
+    env: dict[str, str] | None = None, owner: str | None = None
+) -> str | None:
+    """GH_TOKEN, then the owner's token, then GITHUB_TOKEN / github_token."""
     src = env if env is not None else dict(os.environ)
-    return src.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("github_token")
+    for key in ("GH_TOKEN", *owner_token_keys(owner), "GITHUB_TOKEN", "github_token"):
+        value = (src.get(key) or "").strip()
+        if value:
+            return value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +175,11 @@ def _http(
     token: str,
     data: object = None,
 ) -> subprocess.CompletedProcess[str]:
+    from .readonly_guard import http_refusal
+
+    refused = http_refusal(method, url, token, data, _GITHUB_GRAPHQL)
+    if refused:
+        return _err(refused, returncode=2)
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=body, headers=_headers(token), method=method)
     try:
@@ -1907,12 +2021,17 @@ def pr_merge(
     pr_number: int,
     token: str,
     method: str = "squash",
+    sha: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """PUT /pulls/N/merge. With `sha`, GitHub refuses (409) if the head moved."""
+    body: dict[str, str] = {"merge_method": method}
+    if sha:
+        body["sha"] = sha
     return rest(
         "PUT",
         f"/repos/{repo}/pulls/{pr_number}/merge",
         token,
-        {"merge_method": method},
+        body,
     )
 
 
@@ -1929,12 +2048,41 @@ def pr_checks(
         sha = json.loads(cp.stdout)["head"]["sha"]
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
-    cp2 = rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
+    return commit_checks(repo, sha, token)
+
+
+def commit_checks(
+    repo: str,
+    sha: str,
+    token: str,
+) -> subprocess.CompletedProcess[str]:
+    """Latest check run per name at one commit (Actions runs on a Checks 403,
+    except where checks_read_token_env names a token: that reads them and a 403
+    refuses, #440). More than one page refuses."""
+    cp2 = checks_rest(
+        repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
+    )
+    if cp2.returncode == 403 and not uses_checks_read_token(repo):
+        # Fine-grained tokens without Checks:read get 403 here but can still read
+        # Actions runs (RS#425). App check runs (e.g. rook-approved) are not in that view.
+        print(
+            "note: check-runs returned 403 (token lacks Checks:read); "
+            "showing GitHub Actions workflow runs for the head commit instead.",
+            file=sys.stderr,
+        )
+        return _actions_runs_as_checks(repo, sha, token)
     if cp2.returncode != 0:
         return cp2
     try:
         payload = json.loads(cp2.stdout)
         items = payload.get("check_runs", []) if isinstance(payload, dict) else payload
+        total = payload.get("total_count") if isinstance(payload, dict) else None
+        if isinstance(total, int) and total > len(items):
+            # One page only: refuse rather than judge a partial list (Rook, #439).
+            return _err(
+                f"{total} check runs at {sha[:12]}, more than one page of "
+                f"{len(items)}; can't confirm every check's latest run."
+            )
         # Deduplicate by name, keeping latest by id
         seen: dict[str, dict[str, object]] = {}
         for run in items:
@@ -1950,6 +2098,71 @@ def pr_checks(
         return _ok(json.dumps(list(seen.values())))
     except (json.JSONDecodeError, AttributeError):
         return _err("Unexpected response from check-runs API.")
+
+
+def _actions_runs_as_checks(
+    repo: str, sha: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """Actions workflow runs at `sha`, shaped like check runs (latest per workflow name).
+
+    Reads every page (like ``pr_rerun``): after many re-runs of one workflow, another
+    workflow's newest run can sit past page 1, and a truncated list could report
+    "all passed". Fails closed if the runs don't fit in ``_MAX_RUN_PAGES`` pages.
+    """
+    items: list[object] = []
+    complete = False
+    for page in range(1, _MAX_RUN_PAGES + 1):
+        cp = rest(
+            "GET",
+            f"/repos/{repo}/actions/runs?head_sha={sha}"
+            f"&per_page={_RUNS_PER_PAGE}&page={page}",
+            token,
+        )
+        if cp.returncode != 0:
+            return cp
+        try:
+            payload = json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            return _err("Unexpected response from actions/runs API.")
+        batch = payload.get("workflow_runs") if isinstance(payload, dict) else None
+        if not isinstance(batch, list):
+            return _err("Unexpected response from actions/runs API.")
+        items.extend(batch)
+        total = payload.get("total_count")
+        if len(batch) < _RUNS_PER_PAGE or (
+            isinstance(total, int) and len(items) >= total
+        ):
+            complete = True
+            break
+    if not complete:
+        return _err(
+            f"More than {_MAX_RUN_PAGES * _RUNS_PER_PAGE} Actions runs at {sha[:12]}; "
+            "can't confirm every workflow's latest run."
+        )
+    try:
+        seen: dict[str, dict[str, object]] = {}
+        for run in items:
+            if not isinstance(run, dict) or run.get("head_sha") not in (None, sha):
+                continue
+            n = str(run.get("name", ""))
+            run_id = run.get("id", 0)
+            seen_id = seen[n].get("id", 0) if n in seen else 0
+            if n not in seen or (
+                isinstance(run_id, int)
+                and isinstance(seen_id, int)
+                and run_id > seen_id
+            ):
+                seen[n] = {
+                    "id": run_id,
+                    "name": n,
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
+                    "html_url": run.get("html_url"),
+                    "source": "actions",
+                }
+        return _ok(json.dumps(list(seen.values())))
+    except (json.JSONDecodeError, AttributeError):
+        return _err("Unexpected response from actions/runs API.")
 
 
 def pr_wait(
@@ -2033,7 +2246,9 @@ def pr_annotations(
         sha = json.loads(cp.stdout)["head"]["sha"]
     except (json.JSONDecodeError, KeyError):
         return _err("Could not extract head SHA from PR.")
-    cp2 = rest("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
+    cp2 = checks_rest(
+        repo, f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token
+    )
     if cp2.returncode != 0:
         return cp2
     try:
@@ -2055,7 +2270,8 @@ def pr_annotations(
     for run in seen.values():
         run_id = run.get("id")
         cp3 = rest_paginated(
-            f"/repos/{repo}/check-runs/{run_id}/annotations?per_page=100", token
+            f"/repos/{repo}/check-runs/{run_id}/annotations?per_page=100",
+            _checks_token_for(repo, token),
         )
         if cp3.returncode != 0:
             continue
@@ -2092,19 +2308,35 @@ def _select_runs_to_rerun(
     """Pick which workflow runs on one commit to re-run.
 
     Every review reply, push or manual trigger starts another run of the same
-    workflow on the same head SHA, so the list usually holds superseded runs.
-    Only the newest run per workflow counts (highest run_number, then id). A run
-    that has not completed cannot be re-run yet. With ``failed_only`` the newest
-    run must also have failed. Returns ``(selected, skipped)``; each skipped run
-    carries a ``reason``.
+    workflow on the same head SHA, each in its own check suite.
+
+    With ``failed_only``, runs are grouped by check suite, because GitHub counts
+    every check suite on the head commit for required status checks: an older
+    failed suite still blocks the merge even when a newer run of the same
+    workflow passed (#413). Each suite whose newest attempt failed is re-run.
+
+    Without ``failed_only``, only the newest run per workflow is re-run (highest
+    run_number, then id); older runs are skipped as superseded.
+
+    A run that has not completed cannot be re-run yet. Returns
+    ``(selected, skipped)``; each skipped run carries a ``reason``.
     """
 
-    def rank(run: dict[str, Any]) -> tuple[int, int]:
-        return (run.get("run_number") or 0, run.get("id") or 0)
+    def rank(run: dict[str, Any]) -> tuple[int, int, int]:
+        return (
+            run.get("run_number") or 0,
+            run.get("run_attempt") or 0,
+            run.get("id") or 0,
+        )
+
+    def group_key(run: dict[str, Any]) -> object:
+        if failed_only:
+            return ("suite", run.get("check_suite_id") or run.get("id"))
+        return ("workflow", run.get("workflow_id") or run.get("name") or run.get("id"))
 
     newest: dict[object, int] = {}
     for index, run in enumerate(runs):
-        key = run.get("workflow_id") or run.get("name") or run.get("id")
+        key = group_key(run)
         best = newest.get(key)
         if best is None or rank(run) > rank(runs[best]):
             newest[key] = index
@@ -2134,10 +2366,12 @@ def pr_rerun(
     token: str,
     failed_only: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Re-run the newest run of each workflow on a PR's head commit.
+    """Re-run workflow runs on a PR's head commit.
 
-    With ``failed_only``, only workflows whose newest run failed are re-run, and
-    only their failed jobs. Superseded and still-running runs are never re-run.
+    Without ``failed_only``, the newest run of each workflow is re-run. With
+    ``failed_only``, every check suite whose newest attempt failed is re-run
+    (failed jobs only), since GitHub counts each suite for required checks.
+    Still-running runs are never re-run.
     """
     cp = rest("GET", f"/repos/{repo}/pulls/{pr_number}", token)
     if cp.returncode != 0:
@@ -2192,7 +2426,7 @@ def pr_reviews(
     pr_number: int,
     token: str,
 ) -> subprocess.CompletedProcess[str]:
-    """Return submitted reviews for a PR (reviewer login, state, submitted_at, body)."""
+    """Return submitted reviews for a PR (reviewer login, state, submitted_at, commit_id, body)."""
     cp = rest_paginated(f"/repos/{repo}/pulls/{pr_number}/reviews?per_page=100", token)
     if cp.returncode != 0:
         return cp
@@ -2206,6 +2440,7 @@ def pr_reviews(
             "user": r.get("user", {}).get("login", ""),
             "state": r.get("state", ""),
             "submitted_at": r.get("submitted_at", ""),
+            "commit_id": r.get("commit_id"),
             "body": r.get("body", ""),
         }
         for r in reviews
@@ -2229,10 +2464,124 @@ def pr_request_reviewer(
     )
 
 
-def token_from_repo(repo_dir: Path) -> str | None:
-    """Try to resolve a GH token from the repo .env and environment."""
+# ---------------------------------------------------------------------------
+# Commit statuses (#381). A commit status is NOT a check run: a required check
+# pinned to an App's integration_id ignores statuses, whoever posts them.
+# ---------------------------------------------------------------------------
+
+COMMIT_STATUS_STATES: tuple[str, ...] = ("success", "failure", "pending", "error")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHORT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,39}$")
+
+
+def is_full_sha(value: str) -> bool:
+    return bool(_FULL_SHA_RE.match(value))
+
+
+def is_short_sha(value: str) -> bool:
+    return bool(_SHORT_SHA_RE.match(value))
+
+
+def commit_status_payload(
+    state: str,
+    context: str,
+    description: str | None = None,
+    target_url: str | None = None,
+) -> dict[str, str]:
+    """Build the JSON body for POST /repos/{repo}/statuses/{sha}."""
+    if state not in COMMIT_STATUS_STATES:
+        raise ValueError(
+            f"state must be one of {', '.join(COMMIT_STATUS_STATES)}, got {state!r}"
+        )
+    if not context.strip():
+        raise ValueError("context must not be empty")
+    payload = {"state": state, "context": context}
+    if description is not None:
+        payload["description"] = description
+    if target_url is not None:
+        payload["target_url"] = target_url
+    return payload
+
+
+def commit_status_endpoint(repo: str, sha: str) -> str:
+    return f"/repos/{repo}/statuses/{sha}"
+
+
+def commit_resolve_sha(
+    repo: str, ref: str, token: str
+) -> subprocess.CompletedProcess[str]:
+    """GET /repos/{repo}/commits/{ref}; stdout is the full 40-char SHA."""
+    encoded = urllib.parse.quote(ref, safe="")
+    cp = rest("GET", f"/repos/{repo}/commits/{encoded}", token)
+    if cp.returncode != 0:
+        return cp
+    try:
+        sha = json.loads(cp.stdout).get("sha")
+    except (json.JSONDecodeError, AttributeError):
+        sha = None
+    if not isinstance(sha, str) or not is_full_sha(sha):
+        return _err(f"Unexpected commit response for {ref!r} in {repo}.")
+    return _ok(sha.lower())
+
+
+def commit_status_create(
+    repo: str, sha: str, token: str, payload: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """POST a commit status. Statuses never satisfy an App-pinned check."""
+    return rest("POST", commit_status_endpoint(repo, sha), token, payload)
+
+
+def http_error_reason(cp: subprocess.CompletedProcess[str], fallback: str) -> str:
+    """One-line reason for a failed rest() call: 'HTTP 422: message'."""
+    raw = (cp.stderr or cp.stdout or "").strip()
+    message = raw
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+        message = parsed["message"]
+        errors = parsed.get("errors")
+        if isinstance(errors, list):
+            details = [
+                str(e.get("message") or e.get("code") or "")
+                for e in errors
+                if isinstance(e, dict)
+            ]
+            details = [d for d in details if d]
+            if details:
+                message = f"{message} ({'; '.join(details)})"
+    message = " ".join(message.split()) or fallback
+    if cp.returncode > 1:
+        return f"HTTP {cp.returncode}: {message}"
+    return message
+
+
+def token_from_repo(repo_dir: Path, owner: str | None = None) -> str | None:
+    """Resolve a GH token (RS#365 order).
+
+    1. ``GH_TOKEN`` set by the caller (not one seeded from a .env file).
+    2. The owner's own token: ``GH_TOKEN_<OWNER>`` / ``GITHUB_TOKEN_<OWNER>``.
+    3. Anything else in the environment or the repo/cwd ``.env`` files.
+    """
+    real_env = {k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS}
+    first = resolve_token(
+        {
+            k: real_env[k]
+            for k in ("GH_TOKEN", *owner_token_keys(owner))
+            if k in real_env
+        },
+        owner=owner,
+    )
+    from .readonly_guard import check_resolved
+
+    if first:
+        check_resolved(first)
+        return first
     env = dict(os.environ)
     for env_file in (repo_dir / ".env", Path.cwd() / ".env"):
         for k, v in _load_env_file(env_file).items():
             env.setdefault(k, v)
-    return resolve_token(env)
+    token = resolve_token(env, owner=owner)
+    check_resolved(token)
+    return token

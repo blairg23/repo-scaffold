@@ -1,7 +1,14 @@
 name: Validate PR body format
 
+# `pull_request`, not `pull_request_target`: GitHub now blocks
+# pull_request_target on public repositories by default, so every run here
+# ended in startup_failure from ~2026-12-07 and the required `validate-pr`
+# check was never created. This job needs no secrets and never checks out
+# code, so `pull_request` is enough. On fork PRs the token is read-only: the
+# label/comment writes below are best-effort there, and the body check itself
+# still runs. See https://gh.io/securely-using-pull_request_target
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
 jobs:
@@ -68,12 +75,19 @@ jobs:
               }
             }
 
-            await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: number,
-              labels: ["needs-format"],
-            });
+            const readOnly = (err) => err.status === 403 || err.status === 404;
+            try {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: number,
+                labels: ["needs-format"],
+              });
+            } catch (err) {
+              if (!readOnly(err)) throw err;
+              core.warning(`Could not label PR #${number} (read-only token on a fork PR): ${err.message}`);
+              return;
+            }
 
             // Avoid posting a duplicate notice on every push while the PR stays
             // malformed -- only comment once, when the notice isn't already

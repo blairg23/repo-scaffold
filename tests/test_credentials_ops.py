@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from repo_scaffold import cli
 from repo_scaffold.credentials_ops import (
     ConfigReadError,
+    CredentialsCheckSummary,
     check_repository_credentials,
     scan_git_config,
     redact,
@@ -354,3 +356,232 @@ def test_scan_git_config_raises_on_unreadable_file(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigReadError):
         scan_git_config(bad)
+
+
+# --- Rook's review of 2026-10-29, and what turned up while fixing it ---
+
+CLEAN = "https://github.com/o/r.git"
+
+
+def _values(path: Path, key: str) -> list[str]:
+    cp = subprocess.run(
+        ["git", "config", "--file", str(path), "--get-all", key],
+        capture_output=True,
+        text=True,
+    )
+    return cp.stdout.splitlines()
+
+
+def _check(repo_dir: Path, fix: bool = False) -> CredentialsCheckSummary:
+    return check_repository_credentials(
+        repo_dir=repo_dir, repo="o/r", fix=fix, out=lambda _: None
+    )
+
+
+@pytest.mark.parametrize(
+    "userinfo",
+    [
+        SECRET,
+        f"{SECRET}:",
+        f"{SECRET}:x-oauth-basic",
+        "github_pat_ExampleSecretValue0123456789",
+        "0123456789abcdef0123456789abcdef01234567",
+        SECRET.replace("_", "%5F"),
+        ":only-a-password",
+        "alice:half@other",
+    ],
+)
+def test_every_sign_in_form_is_found_masked_and_stripped(userinfo: str) -> None:
+    url = f"https://{userinfo}@github.com/o/r.git"
+
+    assert url_has_secret(url)
+    assert redact(url) == "https://<REDACTED>@github.com/o/r.git"
+    assert strip_url_secret(url) == CLEAN
+
+
+def test_plain_username_is_not_a_secret() -> None:
+    assert not url_has_secret("https://alice@github.com/o/r.git")
+
+
+def test_ssh_url_keeps_its_username() -> None:
+    assert strip_url_secret("ssh://git:pw@host/o/r.git") == "ssh://git@host/o/r.git"
+
+
+@pytest.mark.parametrize("key", ["remote.origin.url", "remote.origin.pushurl"])
+@pytest.mark.parametrize("included", [False, True])
+def test_token_as_username_is_found_and_fixed(
+    repo: Path, tmp_path: Path, key: str, included: bool
+) -> None:
+    path = repo / ".git" / "config"
+    if included:
+        path = tmp_path / "extra.cfg"
+        _git("config", "include.path", str(path), cwd=repo)
+    _git(
+        "config",
+        "--file",
+        str(path),
+        key,
+        f"https://{SECRET}@github.com/o/r.git",
+        cwd=repo,
+    )
+
+    assert [(f.config_path, f.key) for f in _check(repo).findings] == [(path, key)]
+    assert [f.key for f in _check(repo, fix=True).fixed] == [key]
+    assert _values(path, key) == [CLEAN]
+    assert SECRET not in path.read_text()
+
+
+def test_fix_keeps_every_value_of_a_multi_valued_key(repo: Path) -> None:
+    path = repo / ".git" / "config"
+    for url in (f"https://a:{SECRET}@one.test/r", "https://two.test/r", "git@x:r"):
+        _git("config", "--add", "remote.origin.pushurl", url, cwd=repo)
+
+    summary = _check(repo, fix=True)
+
+    assert not summary.remaining
+    assert _values(path, "remote.origin.pushurl") == [
+        "https://one.test/r",
+        "https://two.test/r",
+        "git@x:r",
+    ]
+
+
+def test_fix_finds_a_remote_with_capitals_in_its_name(repo: Path) -> None:
+    _git("remote", "add", "MyFork", f"https://a:{SECRET}@github.com/me/r", cwd=repo)
+
+    assert not _check(repo, fix=True).remaining
+    path = repo / ".git" / "config"
+    assert _values(path, "remote.MyFork.url") == ["https://github.com/me/r"]
+
+
+@pytest.mark.parametrize(
+    "where", ["github.com/o/fork", "gitlab.test/o/r", "github.com/old/r.git"]
+)
+def test_fix_never_points_origin_at_another_repo(repo: Path, where: str) -> None:
+    _git("remote", "add", "origin", f"https://a:{SECRET}@{where}", cwd=repo)
+
+    _check(repo, fix=True)
+
+    path = repo / ".git" / "config"
+    assert _values(path, "remote.origin.url") == [f"https://{where}"]
+
+
+def test_fix_keeps_headers_that_hold_no_sign_in(repo: Path) -> None:
+    key = "http.https://github.com/.extraheader"
+    for value in ("X-Trace: 1", f"AUTHORIZATION: bearer {SECRET}"):
+        _git("config", "--add", key, value, cwd=repo)
+
+    assert not _check(repo, fix=True).remaining
+    assert _values(repo / ".git" / "config", key) == ["X-Trace: 1"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"authorization: {SECRET}",
+        f"Authorization:{SECRET}",
+        f"AUTHORIZATION: basic {SECRET} more",
+        f"X-Url: https://a:{SECRET}@h/ authorization: {SECRET}",
+        f"https://a:b@h/?authorization:{SECRET}",
+        f"https://a:b@h/{SECRET}?token=other-secret",
+    ],
+)
+def test_redact_never_shows_part_of_a_secret(value: str) -> None:
+    shown = redact(value)
+    assert SECRET not in shown and "other-secret" not in shown
+
+
+def test_secret_in_the_name_of_a_setting(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`url.<base>.insteadOf` holds the URL in the key. --fix leaves it alone."""
+    key = f"url.https://a:{SECRET}@github.com/.insteadof"
+    _git("config", key, "https://github.com/", cwd=repo)
+    monkeypatch.chdir(repo)
+
+    assert cli.main(["check", "credentials", "--repo", "o/r", "--fix"]) == 1
+
+    text = "".join(capsys.readouterr()) + repr(_check(repo))
+    assert SECRET not in text
+    assert "FAILED o/r: url.https://***@github.com/.insteadof" in text
+    assert "FIXED" not in text
+
+
+def test_token_in_an_unknown_setting_is_reported(repo: Path) -> None:
+    _git("config", "credential.helper", f"!echo password={SECRET}", cwd=repo)
+
+    (finding,) = _check(repo, fix=True).remaining
+
+    assert (finding.key, finding.detail) == ("credential.helper", "<REDACTED>")
+
+
+def test_failed_write_is_reported_as_failed(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("origin", "other"):
+        _git("remote", "add", name, f"https://a:{SECRET}@github.com/o/r", cwd=repo)
+    (repo / ".git" / "config.lock").touch()  # git refuses to write now
+    monkeypatch.chdir(repo)
+
+    assert cli.main(["check", "credentials", "--repo", "o/r", "--fix"]) == 1
+
+    text = "".join(capsys.readouterr())
+    assert SECRET not in text
+    assert text.count("FAILED o/r") == 2 and "FIXED" not in text
+
+
+def test_linked_worktree_submodule_and_old_token_file(
+    repo: Path, tmp_path: Path
+) -> None:
+    _git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+        cwd=repo,
+    )
+    linked = tmp_path / "linked"
+    _git("worktree", "add", "-q", str(linked), cwd=repo)
+    common = repo / ".git"
+    url = f"https://{SECRET}@github.com/o/r.git"
+    paths = [
+        common / "config",
+        common / "worktrees" / "linked" / "config.worktree",
+        common / "modules" / "sub" / "config",
+    ]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _git("config", "--file", str(path), "remote.r.url", url, cwd=tmp_path)
+    (common / ".git-credentials").write_text(url)
+    (common / ".git-credentials.lock").touch()  # empty: nothing in it
+
+    for start in (repo, linked):
+        found = {f.config_path.resolve() for f in _check(start).findings}
+        want = {p.resolve() for p in [*paths, common / ".git-credentials"]}
+        assert found == want
+
+    assert [f.key for f in _check(linked, fix=True).remaining] == [".git-credentials"]
+
+
+def test_repo_asked_for_by_name_but_not_found_is_not_a_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["check", "credentials", "--repo", "o/r"]) == 1
+    assert "SKIP  o/r" in capsys.readouterr().out
+
+
+def test_all_skips_missing_checkouts_and_reads_git_env_from_no_one(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A GIT_DIR in the environment must not point the check at another repo."""
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
+    targets = [("o/r", repo), ("o/gone", tmp_path / "gone")]
+    monkeypatch.setattr(cli, "_resolve_repo_targets", lambda ns: (targets, None))
+
+    assert cli.main(["check", "credentials", "--all"]) == 0

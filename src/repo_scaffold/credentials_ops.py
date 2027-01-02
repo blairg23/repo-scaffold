@@ -10,47 +10,65 @@ This has already happened twice in this project (see b8a9f12, which stripped the
 blocked by a credential prompt can clear it with one `git remote set-url`, the
 task proceeds, and the residue lands in a file nobody reads again. So the check
 is automated rather than left to whoever is mid-task to remember.
+
+Output names files and settings, never their secret values.
 """
 
 from __future__ import annotations
 
 import os
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote
 
-# userinfo in an HTTP(S) remote: scheme://<user>[:<secret>]@host/...
-# Captured so the secret can be redacted without discarding the rest of the URL.
-_URL_USERINFO = re.compile(
-    r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^/@:]+)(?::(?P<secret>[^/@]*))?@(?P<rest>.+)$"
+from .auth_ops import (
+    _GIT_LOCAL_ENV,
+    _REMOTE_URL_KEY,
+    _TOKEN_RE,
+    _credential_files,
+    _git,
+    _has_token,
+    _linked_git_dirs,
+    _safe_key,
+    _submodule_git_dirs,
 )
 
-# Config keys git reports in lowercase; extraheader is only a finding when it
-# carries an actual authorization value.
-_EXTRAHEADER_KEY = re.compile(r"^http\..*\.extraheader$|^http\.extraheader$")
-# `pushurl` is as effective as `url` for pushes and is equally visible in
-# `git remote -v`, so a push-only credential must be a finding too.
-_REMOTE_URL_KEY = re.compile(r"^remote\.(?P<name>.+)\.(?P<kind>pushurl|url)$")
+_MASK = "<REDACTED>"
 
+# Everything up to the last @ before the path is the sign-in part. The last one,
+# because a password may itself hold an @, and half of it must not be printed.
+_URL = re.compile(
+    r"^(?P<scheme>[a-z][a-z0-9+.-]*://)(?P<userinfo>[^/?#]*)@(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+# GitHub tokens from before April 2021 have no prefix: 40 hex digits.
+_OLD_TOKEN = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
+_EXTRAHEADER_KEY = re.compile(r"^http\.(.*\.)?extraheader$", re.DOTALL)
 _AUTHORIZATION = re.compile(r"authorization\s*:", re.IGNORECASE)
 
 
 @dataclass
 class CredentialFinding:
-    """One offending config entry. `detail` is always redacted."""
+    """One offending entry. `key` and `detail` are always safe to print."""
 
     config_path: Path
     key: str
     detail: str
+    # The key as git knows it. It can hold a secret itself, so it stays out of repr.
+    raw_key: str = field(default="", repr=False)
+    # Why --fix leaves this one alone; empty when it can be fixed.
+    manual: str = ""
 
 
 @dataclass
 class CredentialsCheckSummary:
     repo: str
     findings: list[CredentialFinding] = field(default_factory=list)
-    fixed: list[str] = field(default_factory=list)
+    fixed: list[CredentialFinding] = field(default_factory=list)
+    # Only filled by --fix: what a second scan still finds.
+    remaining: list[CredentialFinding] = field(default_factory=list)
     scanned: list[Path] = field(default_factory=list)
     skipped: str | None = None
     errors: list[str] = field(default_factory=list)
@@ -61,46 +79,74 @@ class CredentialsCheckSummary:
         return not self.findings and not self.errors
 
 
-def redact(value: str) -> str:
-    """Mask any secret in `value` so findings can be printed safely.
+# ---------------------------------------------------------------------------
+# Recognising and masking secrets
+# ---------------------------------------------------------------------------
 
-    Keeps enough of the surrounding text to identify the entry (scheme, user,
-    host) while replacing the secret itself. Falls back to masking the whole
-    value when it does not parse as a URL, since an unparsed value may itself be
-    a bare token.
-    """
-    match = _URL_USERINFO.match(value.strip())
-    if match:
-        secret = match.group("secret")
-        if secret:
-            return f"{match.group('scheme')}{match.group('user')}:<REDACTED>@{match.group('rest')}"
-        return value.strip()
-    if _AUTHORIZATION.search(value):
-        return re.sub(
-            r"(authorization\s*:\s*\S+\s+).*",
-            r"\1<REDACTED>",
-            value,
-            flags=re.IGNORECASE,
-        )
-    return "<REDACTED>"
+
+def _is_token(text: str) -> bool:
+    text = unquote(text)
+    return bool(_TOKEN_RE.search(text) or _OLD_TOKEN.fullmatch(text))
 
 
 def url_has_secret(url: str) -> bool:
-    """True when the URL carries a password/token in its userinfo.
+    """True when the URL's sign-in part carries a password or token.
 
-    A bare `user@host` (no colon) is normal for SSH-style remotes and is not a
-    finding; only an actual secret component counts.
+    A bare `user@host` is normal and is not a finding, unless the "user" is the
+    token: GitHub accepts `https://<token>@github.com/...` too.
     """
-    match = _URL_USERINFO.match(url.strip())
-    return bool(match and match.group("secret"))
+    match = _URL.match(url.strip())
+    if not match:
+        return False
+    user, _, secret = match["userinfo"].partition(":")
+    return bool(secret) or _is_token(user)
 
 
 def strip_url_secret(url: str) -> str:
-    """Return `url` with any userinfo removed, preserving scheme, host and path."""
-    match = _URL_USERINFO.match(url.strip())
+    """Return `url` without its secret, preserving scheme, host and path.
+
+    The username goes too, except for ssh and the like, where it is part of the
+    address (`ssh://git@host/...`).
+    """
+    url = url.strip()
+    match = _URL.match(url)
     if not match:
-        return url.strip()
-    return f"{match.group('scheme')}{match.group('rest')}"
+        return url
+    user = match["userinfo"].partition(":")[0]
+    web = match["scheme"].lower() in ("http://", "https://")
+    keep = "" if web or not user or _is_token(user) else f"{user}@"
+    return f"{match['scheme']}{keep}{match['rest']}"
+
+
+def redact(value: str) -> str:
+    """Mask any secret in `value` so findings can be printed safely.
+
+    Of a URL only the scheme, host and path are kept: with
+    `https://<token>:x-oauth-basic@...` the username is the secret. Of an auth
+    header only its name is kept. Anything else may be a bare token.
+    """
+    value = value.strip()
+    match = _URL.match(value)
+    if match and not _AUTHORIZATION.search(value):
+        rest = re.split(r"[?#]", match["rest"], maxsplit=1)[0]
+        return f"{match['scheme']}{_MASK}@{_TOKEN_RE.sub(_MASK, rest)}"
+    if _AUTHORIZATION.match(value):
+        return f"authorization: {_MASK}"
+    return _MASK
+
+
+def _key_has_secret(key: str) -> bool:
+    """`url.<base>.insteadOf` and `http.<url>.*` hold a URL in the key itself."""
+    return url_has_secret(key.partition(".")[2]) or _has_token(key)
+
+
+def _printable_key(key: str) -> str:
+    return re.sub(r"://[^/]*@", "://***@", _safe_key(key))
+
+
+# ---------------------------------------------------------------------------
+# Reading git config
+# ---------------------------------------------------------------------------
 
 
 class ConfigReadError(RuntimeError):
@@ -113,10 +159,12 @@ class ConfigReadError(RuntimeError):
 
 
 def _git_config_entries(config_path: Path) -> list[tuple[Path, str, str]]:
-    """Read a git config as (source_file, key, value), keys lowercased.
+    """Read a git config as (source_file, key, value).
 
     Uses git itself rather than an ad-hoc parser so quoting and
-    section/subsection syntax behave exactly as git interprets them.
+    section/subsection syntax behave exactly as git interprets them. git already
+    lowercases the parts of a key where case doesn't count; a remote's name keeps
+    its case, and --fix needs it.
 
     `--includes` matters for correctness: `--file` does not follow include
     directives by default, so a config that pulls a credentialed remote in via
@@ -125,54 +173,89 @@ def _git_config_entries(config_path: Path) -> list[tuple[Path, str, str]]:
     from, so a finding points at the file that needs editing rather than at the
     config that included it.
     """
-    cp = subprocess.run(
+    config_path = config_path.absolute()
+    cp = _git(
         [
-            "git",
             "config",
             "--file",
             str(config_path),
-            "--list",
             "--includes",
             "--show-origin",
             "--null",
+            "--list",
         ],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        config_path.parent,
+        bare=True,
     )
     if cp.returncode != 0:
-        raise ConfigReadError(
-            f"could not read {config_path}: {cp.stderr.strip() or 'git config failed'}"
-        )
+        raise ConfigReadError(f"git could not read {config_path}")
     # Stream shape: origin NUL key LF value NUL origin NUL key LF value NUL ...
-    tokens = [t for t in cp.stdout.split("\0") if t != ""]
+    tokens = cp.stdout.split("\0")
     entries: list[tuple[Path, str, str]] = []
     for origin, record in zip(tokens[::2], tokens[1::2]):
         key, _, value = record.partition("\n")
-        source = origin[len("file:") :] if origin.startswith("file:") else origin
-        entries.append((Path(source), key.strip().lower(), value))
+        # A relative origin would be relative to the folder git ran in.
+        source = config_path.parent / origin.removeprefix("file:")
+        entries.append((source, key, value))
     return entries
 
 
-def _config_paths(repo_dir: Path) -> list[Path]:
-    """Every git config under `repo_dir` worth scanning.
+def _git_dir(repo_dir: Path) -> Path | None:
+    """The folder that holds the repo's config, or None when this isn't a repo."""
+    dot_git = repo_dir / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.exists():
+        # A linked worktree or a submodule: .git is a file that points elsewhere.
+        cp = _git(["rev-parse", "--git-common-dir"], repo_dir)
+        if cp.returncode != 0:
+            raise ConfigReadError(f"git could not find the repository of {repo_dir}")
+        return repo_dir / cp.stdout.strip()
+    if (repo_dir / "HEAD").is_file() and (repo_dir / "config").is_file():
+        return repo_dir
+    return None
 
-    Covers the working tree's own config plus any bare clones repo-scaffold
-    keeps under repos/<owner>/<name>/.bare, which is where the first instance of
-    this bug was found.
-    """
-    paths: list[Path] = []
-    working = repo_dir / ".git" / "config"
-    if working.is_file():
-        paths.append(working)
-    # A bare repo_dir (no .git dir) keeps its config at the top level.
-    bare_self = repo_dir / "config"
-    if not working.is_file() and (repo_dir / "HEAD").is_file() and bare_self.is_file():
-        paths.append(bare_self)
-    repos_root = repo_dir / "repos"
-    if repos_root.is_dir():
-        paths.extend(sorted(repos_root.glob("*/*/.bare/config")))
-    return paths
+
+def _git_dirs(repo_dir: Path) -> list[Path]:
+    """Every git dir of this checkout: its own, those of its linked worktrees and
+    submodules, and the same for any bare clone repo-scaffold keeps under
+    repos/<owner>/<name>/.bare, which is where the first instance was found."""
+    roots = [_git_dir(repo_dir), *sorted(repo_dir.glob("repos/*/*/.bare"))]
+    found: list[Path] = []
+    for root in roots:
+        if root is not None:
+            found += [root, *_linked_git_dirs(root), *_submodule_git_dirs(root)]
+    return list(dict.fromkeys(found))
+
+
+def _config_paths(git_dirs: list[Path]) -> list[Path]:
+    return [
+        path
+        for folder in git_dirs
+        for path in (folder / "config", folder / "config.worktree")
+        if os.path.lexists(path)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# The check
+# ---------------------------------------------------------------------------
+
+
+def _finding(source: Path, key: str, value: str) -> CredentialFinding | None:
+    manual = ""
+    if _key_has_secret(key):
+        manual = "the secret is in the name of the setting"
+    elif _REMOTE_URL_KEY.match(key) and (url_has_secret(value) or _has_token(value)):
+        if _has_token(strip_url_secret(value)):
+            manual = "the token is not in the sign-in part of the URL"
+    elif _EXTRAHEADER_KEY.match(key) and _AUTHORIZATION.search(value):
+        pass
+    elif _has_token(value):
+        manual = "rs does not know what this setting is for"
+    else:
+        return None
+    return CredentialFinding(source, _printable_key(key), redact(value), key, manual)
 
 
 def scan_git_config(config_path: Path) -> list[CredentialFinding]:
@@ -180,19 +263,34 @@ def scan_git_config(config_path: Path) -> list[CredentialFinding]:
 
     Raises ConfigReadError if git cannot read the file.
     """
+    found = [_finding(*entry) for entry in _git_config_entries(config_path)]
+    return [f for f in found if f is not None]
+
+
+def _stored_credentials(git_dirs: list[Path]) -> list[CredentialFinding]:
+    """Token files that the old `auth configure` left in a git dir (#432)."""
+    return [
+        CredentialFinding(
+            path, path.name, _MASK, manual="`auth configure` cleans up these files"
+        )
+        for folder in git_dirs
+        for path in _credential_files(folder)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 0
+    ]
+
+
+def _scan(
+    git_dirs: list[Path], config_paths: list[Path]
+) -> tuple[list[CredentialFinding], list[str]]:
     findings: list[CredentialFinding] = []
-    for source, key, value in _git_config_entries(config_path):
-        remote = _REMOTE_URL_KEY.match(key)
-        if remote and url_has_secret(value):
-            findings.append(
-                CredentialFinding(config_path=source, key=key, detail=redact(value))
-            )
-            continue
-        if _EXTRAHEADER_KEY.match(key) and _AUTHORIZATION.search(value):
-            findings.append(
-                CredentialFinding(config_path=source, key=key, detail=redact(value))
-            )
-    return findings
+    errors: list[str] = []
+    for path in config_paths:
+        try:
+            # Two configs can include the same file.
+            findings += [f for f in scan_git_config(path) if f not in findings]
+        except ConfigReadError as exc:
+            errors.append(str(exc))
+    return findings + _stored_credentials(git_dirs), errors
 
 
 def check_repository_credentials(
@@ -212,25 +310,57 @@ def check_repository_credentials(
     one.
     """
     summary = CredentialsCheckSummary(repo=repo)
+    repo_dir = repo_dir.absolute()
     if not repo_dir.is_dir():
         summary.skipped = f"no local checkout at {repo_dir}"
         return summary
-
-    summary.scanned = _config_paths(repo_dir)
+    try:
+        git_dirs = _git_dirs(repo_dir)
+    except ConfigReadError as exc:
+        summary.errors.append(str(exc))
+        return summary
+    summary.scanned = _config_paths(git_dirs)
     if not summary.scanned:
         summary.skipped = f"not a git repository: {repo_dir}"
         return summary
 
-    for config_path in summary.scanned:
-        try:
-            summary.findings.extend(scan_git_config(config_path))
-        except ConfigReadError as exc:
-            summary.errors.append(str(exc))
-
+    summary.findings, summary.errors = _scan(git_dirs, summary.scanned)
     if fix and summary.findings:
         _apply_fixes(summary=summary, repo=repo, out=out)
-
+        # Believe the files, not the exit codes: whatever a second scan still finds
+        # was not fixed, and a config it can no longer read is an error.
+        summary.remaining, summary.errors = _scan(git_dirs, summary.scanned)
+        left = {(f.config_path, f.raw_key) for f in summary.remaining}
+        if not summary.errors:
+            summary.fixed = [
+                f for f in summary.findings if (f.config_path, f.raw_key) not in left
+            ]
     return summary
+
+
+# ---------------------------------------------------------------------------
+# --fix
+# ---------------------------------------------------------------------------
+
+
+def _clean_values(key: str, values: list[str]) -> list[str]:
+    if _EXTRAHEADER_KEY.match(key):
+        return [v for v in values if not _AUTHORIZATION.search(v)]
+    return [strip_url_secret(v) if url_has_secret(v) else v for v in values]
+
+
+def _is_canonical_origin(path: Path, key: str, values: list[str], repo: str) -> bool:
+    """Is this the `origin` of a normal checkout of `repo` itself?
+
+    Only then may _ensure_origin_remote set it: for a fork, a renamed repo or
+    another host that would silently point `origin` somewhere else.
+    """
+    if key != "remote.origin.url" or len(values) != 1:
+        return False
+    url = strip_url_secret(values[0]).rstrip("/").removesuffix(".git").lower()
+    return (path.parent.name, path.name) == (".git", "config") and (
+        url == f"https://github.com/{repo}".lower()
+    )
 
 
 def _apply_fixes(
@@ -239,83 +369,50 @@ def _apply_fixes(
     repo: str,
     out: Callable[[str], None],
 ) -> None:
-    """Rewrite offending entries in place.
+    """Rewrite offending entries in the file each one came from.
 
-    Remote URLs are rewritten to their tokenless form. `origin` goes through
-    create_ops._ensure_origin_remote so the canonical URL shape stays defined in
-    exactly one place; other remotes keep their existing host and path with only
-    the userinfo removed, since repo-scaffold has no opinion about where they
-    point. A persisted extraheader is unset outright -- the supported form is
-    the in-memory `-c http.extraheader=...` used by create_ops._push_main, which
+    `origin` goes through create_ops._ensure_origin_remote so the canonical URL
+    shape stays defined in exactly one place; other remotes keep their existing
+    host and path, since repo-scaffold has no opinion about where they point. A
+    persisted auth header is removed outright -- the supported form is the
+    in-memory `-c http.extraheader=...` used by create_ops._push_main, which
     never touches disk.
-    """
-    from repo_scaffold.create_ops import _ensure_origin_remote
 
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    for finding in summary.findings:
-        git_dir = finding.config_path.parent
-        work_dir = git_dir.parent if git_dir.name == ".git" else git_dir
-        remote = _REMOTE_URL_KEY.match(finding.key)
-        if remote:
-            name = remote.group("name")
-            # _ensure_origin_remote only knows about `url` on a real checkout's own
-            # config. A pushurl, or an entry that came from an included file, has to
-            # go through the generic strip so the edit lands on the right key in the
-            # right file.
-            canonical_origin = (
-                name == "origin"
-                and remote.group("kind") == "url"
-                and finding.config_path == work_dir / ".git" / "config"
-            )
-            if canonical_origin and work_dir.joinpath(".git").is_dir():
+    The caller scans again afterwards, so a failed write needs no handling here.
+    """
+    from .create_ops import _ensure_origin_remote
+
+    targets = dict.fromkeys(
+        (f.config_path, f.raw_key) for f in summary.findings if not f.manual
+    )
+    for path, key in targets:
+        edit = ["config", "--file", str(path)]
+        cp = _git([*edit, "--null", "--get-all", key], path.parent, bare=True)
+        if cp.returncode != 0:
+            continue
+        values = cp.stdout.split("\0")[:-1]
+        new = _clean_values(key, values)
+        if any(map(_has_token, new)):
+            continue  # It would put the token on git's command line.
+        if _is_canonical_origin(path, key, values, repo):
+            env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+            try:
                 _ensure_origin_remote(
-                    repo_dir=work_dir,
+                    repo_dir=path.parent.parent,
                     env=env,
                     repo=repo,
                     dry_run=False,
                     out=out,
                 )
-            else:
-                current = subprocess.run(
-                    [
-                        "git",
-                        "config",
-                        "--file",
-                        str(finding.config_path),
-                        "--get",
-                        finding.key,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                )
-                cleaned = strip_url_secret(current.stdout.strip())
-                subprocess.run(
-                    [
-                        "git",
-                        "config",
-                        "--file",
-                        str(finding.config_path),
-                        finding.key,
-                        cleaned,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                )
-            summary.fixed.append(finding.key)
+            except RuntimeError:
+                pass  # Its text is git's own, which can quote the URL.
             continue
-        subprocess.run(
-            [
-                "git",
-                "config",
-                "--file",
-                str(finding.config_path),
-                "--unset-all",
-                finding.key,
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        summary.fixed.append(finding.key)
+        if not new:
+            _git([*edit, "--unset-all", key], path.parent, bare=True)
+            continue
+        # The first write replaces every old value at once, so the setting is never
+        # missing, also when a later one fails.
+        for option, value in zip(["--replace-all"] + ["--add"] * len(new), new):
+            cp = _git([*edit, option, key, value], path.parent, bare=True)
+            if cp.returncode != 0:
+                break

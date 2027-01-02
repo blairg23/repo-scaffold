@@ -26,6 +26,7 @@ from .github_api import (
     rest_paginated,
     token_from_repo,
 )
+from .project_access import ProjectAccessResult, check_project_access
 from .project_metadata import write_project_metadata
 
 
@@ -110,12 +111,39 @@ def resolve_project_target_for_auth_check(
     return f"{target.owner}/{target.title} (will be created)"
 
 
+def preflight_project_access(
+    *,
+    repo_dir: Path,
+    repo: str,
+    project_owner: str | None,
+    project_number: int | None,
+) -> ProjectAccessResult:
+    """Read-only Projects v2 permission check; raises RuntimeError when denied."""
+    _ensure_gh_auth(repo_dir)
+    token = _get_token(repo_dir)
+    owner = (project_owner or _parse_repo_owner(repo)).strip()
+    result = check_project_access(token, owner, project_number=project_number)
+    if not result.ok:
+        raise RuntimeError(result.message)
+    return result
+
+
 def _project_scope_hint(stderr: str) -> str:
     lowered = stderr.lower()
+    if "resource not accessible by personal access token" in lowered:
+        return (
+            f"{stderr}\nThis token lacks GitHub Projects write access for the owner: "
+            "fine-grained PATs need Organization permissions → "
+            '"Projects: Read and write" on the org; classic PATs need the '
+            "`project` scope. Run `rs apply backlog ... --with-project "
+            "--auth-check` to see which."
+        )
     if "project scope" in lowered or "missing required token scopes" in lowered:
         return (
             "GitHub Projects access requires `project` scope. "
-            "Run: gh auth refresh -h github.com -s project (or use a token with project access)."
+            "Add the `project` scope to the classic token in GH_TOKEN/GITHUB_TOKEN "
+            "(https://github.com/settings/tokens), or replace that token with one "
+            "that has it."
         )
     return stderr
 
@@ -1010,6 +1038,15 @@ def apply_backlog(
     epics = data.get("epics")
     if not isinstance(epics, list):
         raise RuntimeError("Invalid backlog JSON: expected top-level 'epics' list.")
+
+    if project_number is not None or project_title:
+        access = preflight_project_access(
+            repo_dir=repo_dir,
+            repo=repo,
+            project_owner=project_owner,
+            project_number=project_number,
+        )
+        out(f"GitHub Projects permission OK: {access.message}")
 
     milestones_created = 0
     milestones_skipped = 0

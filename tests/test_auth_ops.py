@@ -7,17 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from repo_scaffold import auth_ops
-from repo_scaffold.auth_ops import configure_auth
+from repo_scaffold.auth_ops import HELPER, HELPER_KEY, configure_auth
 from repo_scaffold.cli import _token_for_auth_path, build_parser, main
 
 TOKEN = "ghp_ExampleSecretValue0123456789abcd"
-
-
-@pytest.fixture(autouse=True)
-def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never hit the network; github_username falls back on its own otherwise."""
-    monkeypatch.setattr(auth_ops, "github_username", lambda _token: "alice")
 
 
 @pytest.fixture()
@@ -30,7 +23,7 @@ def repo(tmp_path: Path) -> Path:
 
 def _helpers(repo: Path) -> list[str]:
     cp = subprocess.run(
-        ["git", "config", "--get-all", "credential.helper"],
+        ["git", "config", "--get-all", HELPER_KEY],
         cwd=repo,
         capture_output=True,
         text=True,
@@ -40,40 +33,14 @@ def _helpers(repo: Path) -> list[str]:
     return cp.stdout.splitlines()
 
 
-def test_configures_credential_store(repo: Path) -> None:
-    cp = configure_auth(TOKEN, path=repo)
-
-    assert cp.returncode == 0
-    creds = repo / ".git" / ".git-credentials"
-    assert creds.is_file()
-    assert f"https://alice:{TOKEN}@github.com" in creds.read_text(encoding="utf-8")
-
-
-def test_credentials_file_is_lf_only_without_bom(repo: Path) -> None:
-    """git-credential-store rejects BOM and CRLF on every platform."""
-    configure_auth(TOKEN, path=repo)
-
-    raw = (repo / ".git" / ".git-credentials").read_bytes()
-    assert b"\r" not in raw
-    assert not raw.startswith(b"\xef\xbb\xbf")
-    assert raw.endswith(b"\n")
-
-
-def test_local_helper_chain_is_reset_then_set(repo: Path) -> None:
-    configure_auth(TOKEN, path=repo)
-
-    helpers = _helpers(repo)
-    assert helpers[0] == ""
-    assert helpers[-1].startswith("store --file")
-
-
 def test_is_idempotent(repo: Path) -> None:
     """Re-running must not accumulate helper entries."""
     configure_auth(TOKEN, path=repo)
-    first = _helpers(repo)
+    before = (repo / ".git" / "config").read_bytes()
+    assert _helpers(repo) == ["", HELPER]
     configure_auth(TOKEN, path=repo)
 
-    assert _helpers(repo) == first
+    assert (repo / ".git" / "config").read_bytes() == before
 
 
 def test_errors_when_not_a_git_repository(tmp_path: Path) -> None:
@@ -87,7 +54,7 @@ def test_errors_without_a_token(repo: Path) -> None:
     cp = configure_auth("", path=repo)
 
     assert cp.returncode != 0
-    assert not (repo / ".git" / ".git-credentials").exists()
+    assert _helpers(repo) == []
 
 
 def test_auth_configure_is_a_recognised_top_level_command() -> None:
@@ -98,29 +65,23 @@ def test_auth_configure_is_a_recognised_top_level_command() -> None:
     assert ns.auth_command == "configure"
 
 
-def test_auth_configure_survives_argv_normalisation(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auth_configure_survives_argv_normalisation(repo: Path) -> None:
     """The real entry point, not just the parser, must route `auth` correctly."""
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     assert main(["auth", "configure", "--path", str(repo)]) == 0
-    assert (repo / ".git" / ".git-credentials").is_file()
+    assert _helpers(repo) == ["", HELPER]
 
 
-def test_deprecated_workspace_alias_still_configures(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+def test_deprecated_workspace_alias_still_configures(repo: Path) -> None:
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     assert main(["workspace", "configure-auth", "--path", str(repo)]) == 0
-    assert (repo / ".git" / ".git-credentials").is_file()
+    assert _helpers(repo) == ["", HELPER]
 
 
-def test_deprecated_workspace_alias_warns(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path: TOKEN)
+def test_deprecated_workspace_alias_warns(repo: Path) -> None:
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     with pytest.warns(DeprecationWarning, match="auth configure"):
         main(["workspace", "configure-auth", "--path", str(repo)])

@@ -6,16 +6,20 @@ import io
 import os
 import sys
 import tempfile
+from collections.abc import Callable
+from typing import Any
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .auth_tokens import is_placeholder_token, resolve_gh_token
 from .backlog_import import build_backlog_import_file
+from .body_validation import TemplateFetchError, gate_body, template_text
 from .backlog_ops import (
     BacklogApplySummary,
     IssueDetail,
     apply_backlog,
     fetch_issue,
+    preflight_project_access,
     resolve_authenticated_login,
     resolve_project_target_for_auth_check,
 )
@@ -23,21 +27,30 @@ from .credentials_ops import (
     CredentialsCheckSummary,
     check_repository_credentials,
 )
+from .create_ops import GATE_PROFILES as GATE_PROFILE_NAMES
+from .create_ops import GATE_STATUS_CONTEXTS
 from .create_ops import (
     ConfigsCheckSummary,
     ConfigsSyncResult,
+    CouldNotVerifyError,
     CreateSummary,
     SettingsCheckSummary,
     TemplatesCheckSummary,
     TemplatesSyncResult,
+    apply_gate_ruleset,
+    check_gate_ruleset,
+    remove_gate_ruleset,
     apply_repository_settings,
     check_repository_configs,
     check_repository_settings,
     check_repository_templates,
     create_repository,
+    GateProfile,
+    resolve_gate_profile,
     sync_repository_configs,
     sync_repository_ruleset,
     sync_repository_templates,
+    with_repo_gate_settings,
 )
 from .delete_ops import DeleteSummary, delete_repositories
 from .discover_ops import (
@@ -76,6 +89,15 @@ from .github_api import (
     label_create,
     label_delete,
     label_list,
+    COMMIT_STATUS_STATES,
+    commit_checks,
+    commit_resolve_sha,
+    commit_status_create,
+    commit_status_endpoint,
+    commit_status_payload,
+    http_error_reason,
+    is_full_sha,
+    is_short_sha,
     pr_annotations,
     pr_check_sop,
     pr_checks,
@@ -95,8 +117,25 @@ from .github_api import (
     repo_archive,
     token_from_repo,
 )
+from .github_api import http_error_reason as github_http_error_reason
+from .merge_gate import evaluate_ci, evaluate_sop, parse_json_list
+from .merge_hold import active_merge_hold
+from .merge_hold import refusal_message as merge_hold_refusal
+from .rook_audit_gate import run_audit_gate
+from .approval_ops import (
+    CONFIG_ERROR,
+    ApprovalResult,
+    resolve_allowed_app_ids,
+    verify_approval,
+)
 from .overwrite_policy import ApplySummary, OverwritePolicy, apply_files
-from .project_config import resolve_languages_for_repo
+from .project_config import (
+    CONFIG_FILENAME,
+    GATE_KEY,
+    code_quality_opt_out,
+    repo_gate_settings,
+    resolve_languages_for_repo,
+)
 from .project_ops import (
     ProjectItemsSummary,
     ProjectListSummary,
@@ -177,8 +216,12 @@ def _load_env_file(path: Path) -> dict[str, str]:
 
 
 def _seed_env_from_dotenv(path: Path) -> None:
+    from .github_api import DOTENV_SEEDED_KEYS
+
     for key, value in _load_env_file(path).items():
-        os.environ.setdefault(key, value)
+        if key not in os.environ:
+            os.environ[key] = value
+            DOTENV_SEEDED_KEYS.add(key)
 
     resolved_token = resolve_gh_token(os.environ)
     current_gh_token = os.environ.get("GH_TOKEN")
@@ -186,6 +229,8 @@ def _seed_env_from_dotenv(path: Path) -> None:
         not current_gh_token or is_placeholder_token(current_gh_token)
     ):
         os.environ["GH_TOKEN"] = resolved_token
+        # Derived from generic keys, not set by the caller: an owner token wins.
+        DOTENV_SEEDED_KEYS.add("GH_TOKEN")
 
     if not os.environ.get("GITHUB_ORG") and os.environ.get("github_org"):
         os.environ["GITHUB_ORG"] = os.environ["github_org"]
@@ -211,6 +256,41 @@ def _seed_env_from_dotenv(path: Path) -> None:
         "github_tickets_dir"
     ):
         os.environ[BACKLOG_TICKETS_DIR_ENV] = os.environ["github_tickets_dir"]
+
+
+_CURRENT_ARGV: list[str] = []
+
+
+def _token_for_target_repo(target_repo: str) -> str | None:
+    """Token for an ``owner/name`` command, or None after printing the fix (RS#365).
+
+    Fine-grained PATs are bound to one owner, so a missing token used to go out
+    as an empty Bearer header and come back as a bare ``401 Bad credentials``.
+    """
+    import shlex
+
+    from .github_api import owner_of, owner_token_keys
+
+    owner = owner_of(target_repo)
+    token = token_from_repo(Path.cwd(), owner=owner)
+    if token:
+        return token
+    keys = owner_token_keys(owner)
+    var = keys[1] if keys else "GITHUB_TOKEN_<OWNER>"
+    # Echo only the subcommand words, never flag values (a --body may hold
+    # private text, and stderr ends up in logs).
+    words = []
+    for arg in _CURRENT_ARGV:
+        if arg.startswith("-"):
+            break
+        words.append(arg)
+    print(
+        f"error: no GitHub token for owner {owner or target_repo}. "
+        f"Set {var} (or GH_TOKEN) in the environment, then rerun:\n"
+        f'  GH_TOKEN="${var}" rs {shlex.join(words)} ...',
+        file=sys.stderr,
+    )
+    return None
 
 
 def _normalize_owner_repo(raw: str, *, allow_host_prefix: bool) -> str | None:
@@ -256,31 +336,75 @@ def _token_for_auth_path(auth_path: Path | None) -> str:
     token_from_repo seeds itself from os.environ and applies a repo's .env only
     via setdefault, so an ambient GH_TOKEN (which is already present for the
     checkout we are running from) wins over the .env of whatever --path points
-    at. That would quietly write repo A's PAT into repo B's credential store.
-    Read the target's .env directly first, and fall back to ambient resolution
-    only when it has none.
+    at. That would quietly use repo A's PAT for repo B. Read the target's .env
+    directly first (for a worktree or submodule also the .env of the checkout it
+    belongs to), and fall back to ambient resolution only when there is none.
     """
+    from .auth_ops import env_dirs
     from .github_api import _load_env_file, resolve_token
+    from .readonly_guard import check_resolved
 
     if auth_path is not None:
-        own = resolve_token(_load_env_file(auth_path / ".env"))
-        if own:
-            return own
+        for env_dir in env_dirs(auth_path) if auth_path.is_dir() else [auth_path]:
+            own = resolve_token(_load_env_file(env_dir / ".env"))
+            if own:
+                check_resolved(own)
+                return own
     return token_from_repo(auth_path or Path.cwd()) or ""
+
+
+def _refuse_resolved_app_token(token: str | None, what: str) -> bool:
+    """Second guard for commands that resolve their token late (from --path's .env).
+
+    The main() guard only sees the ambient environment. A target checkout's .env can
+    still hold a ghs_ App token, and these commands write locally with it (credential
+    store, git config, clone/pull). App tokens are read-only in rs, so refuse.
+    """
+    from .readonly_guard import is_app_token
+
+    if token and is_app_token(token):
+        print(
+            f"Refused: '{what}' resolved a GitHub App installation token (ghs_) from the "
+            "target checkout. App tokens are read-only in rs.",
+            file=sys.stderr,
+        )
+        return True
+    return False
 
 
 def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
     """Shared by `auth configure` and the deprecated `workspace configure-auth`."""
-    from .auth_ops import configure_auth
+    from .auth_ops import checkout_token, configure_auth
+    from .github_api import DOTENV_SEEDED_KEYS
 
-    auth_path = Path(auth_path_arg).resolve() if auth_path_arg else None
-    token = _token_for_auth_path(auth_path)
-    cp = configure_auth(token, path=auth_path)
-    if cp.returncode != 0:
-        print(cp.stderr.strip(), file=sys.stderr)
+    auth_path = Path(auth_path_arg).resolve() if auth_path_arg else Path.cwd()
+    if not auth_path.is_dir():
+        print(f"Not a git repository: {auth_path}", file=sys.stderr)
         return 1
-    print(cp.stdout.strip())
-    return 0
+    # The same rule as git_credential, so this can't succeed on a token git won't get.
+    # main() has put the .env of the current folder in os.environ: leave that out.
+    real_env = {k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS}
+    token, why = checkout_token(auth_path, real_env)
+    if token is None:
+        print(f"Nothing changed: {why}", file=sys.stderr)
+        return 2 if why.startswith("Refused") else 1
+    cp = configure_auth(token, path=auth_path)
+    if cp.stdout.strip():
+        print(cp.stdout.strip())
+    if cp.stderr.strip():
+        print(cp.stderr.strip(), file=sys.stderr)
+    return 1 if cp.returncode != 0 else 0
+
+
+def _dispatch_git_credential(ns: argparse.Namespace) -> int:
+    """`auth git-credential`: git calls this. Runs before any .env is seeded, so
+    nothing in a checkout's .env except the token can reach this process."""
+    from .auth_ops import git_credential
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(newline="\n")  # git wants LF on Windows too
+    path = Path(ns.auth_path).resolve() if ns.auth_path else Path.cwd()
+    return git_credential(ns.operation, path, sys.stdin, sys.stdout)
 
 
 def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
@@ -293,10 +417,14 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
             print("Error: --repo must be in owner/repo format.", file=sys.stderr)
             return 2
         token = _token_for_auth_path(None) or None
+        if _refuse_resolved_app_token(token, "rs repo clone"):
+            return 2
         cp = repo_clone(repo, Path(ns.path), token, branch=ns.branch)
     else:
         target = Path(ns.path).resolve()
         token = _token_for_auth_path(target) or None
+        if _refuse_resolved_app_token(token, "rs repo pull"):
+            return 2
         cp = repo_pull(target, token)
 
     if token is None:
@@ -309,6 +437,44 @@ def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
         return 1
     print(cp.stdout.strip())
     return 0
+
+
+def _gate_for_repo(
+    gate: GateProfile | None, repo_dir: Path, repo: str
+) -> GateProfile | None:
+    """``gate`` plus the repo's own ``gate:`` section of .repo-scaffold.yml.
+
+    The section (required checks, code_scanning opt-out) is read only from a
+    verified clone of ``repo``. It needs a gate profile: without --gate the
+    built-in checks (check-sop, validate-pr) would be required on a repo
+    that does not run them, so this refuses instead (#381).
+    """
+    settings = repo_gate_settings(repo_dir, repo)
+    if settings is None:
+        return gate
+    if gate is None:
+        raise RuntimeError(
+            f"{repo}: {CONFIG_FILENAME} has a '{GATE_KEY}:' section (its own "
+            "required checks), which only applies with --gate <profile>. Run "
+            "again with --gate (e.g. --gate rook)."
+        )
+    return with_repo_gate_settings(
+        gate,
+        required_checks=settings.required_checks,
+        code_scanning=settings.code_scanning,
+    )
+
+
+def _code_quality_kwargs(
+    repo_dir: Path, repo: str, *, flag: bool = False
+) -> dict[str, Any]:
+    """``code_quality_opt_out`` kwarg for a check/apply call, empty when strict.
+
+    The opt-out is ``--no-code-quality`` or ``code_quality: false`` in the
+    repo's own .repo-scaffold.yml, read only from a verified clone (#403).
+    """
+    source = code_quality_opt_out(repo_dir, repo, flag=flag)
+    return {"code_quality_opt_out": source} if source is not None else {}
 
 
 def _resolve_repo_targets(
@@ -524,6 +690,53 @@ def _add_scaffold_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_template_check_args(cmd: argparse.ArgumentParser, *, issue: bool) -> None:
+    """Flags for the client-side body/template check (#359)."""
+    if issue:
+        cmd.add_argument(
+            "--template",
+            default=None,
+            metavar="NAME",
+            help=(
+                "Issue template the body must follow (file stem, e.g. ticket or "
+                "epic). Default: any of the repo's templates; an 'epic' label "
+                "selects epic."
+            ),
+        )
+    cmd.add_argument(
+        "--skip-template-check",
+        "--skip-body-check",
+        "--no-validate",
+        dest="skip_template_check",
+        action="store_true",
+        help=(
+            "Send the body without the template check. Requires a non-empty "
+            "--reason, which is appended to the body."
+        ),
+    )
+    cmd.add_argument(
+        "--reason",
+        dest="skip_reason",
+        default=None,
+        help="Why the template check is skipped (required with --skip-template-check)",
+    )
+
+
+def _print_template(repo: str, token: str, kind: str, name: str | None) -> int:
+    """Print the exact template file a body must follow (#359)."""
+    try:
+        tpl, tset = template_text(repo, token, kind, name)
+    except (ValueError, TemplateFetchError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if tset.note:
+        print(tset.note, file=sys.stderr)
+    where = "bundled" if tset.source == "bundled" else repo
+    print(f"# template: {tpl.path} ({where})", file=sys.stderr)
+    sys.stdout.write(tpl.text if tpl.text.endswith("\n") else tpl.text + "\n")
+    return 0
+
+
 def _resolve_body(body: str | None, body_file: str | None) -> str | None:
     if body is not None and body_file is not None:
         raise SystemExit("error: --body and --body-file are mutually exclusive")
@@ -539,6 +752,124 @@ def _resolve_body(body: str | None, body_file: str | None) -> str | None:
                 f"error: --body-file {body_file!r} is not valid UTF-8: {exc}"
             ) from exc
     return body
+
+
+_STATUS_NOT_CHECK_NOTE = (
+    "note: a commit status is not a check run; a required check pinned to an "
+    "App integration_id ignores it."
+)
+
+
+def _check_approval(
+    repo: str, pr_number: int, token: str | None, *, sha: str | None
+) -> ApprovalResult:
+    """verify_approval with the repo's allowed App ids; a bad config refuses."""
+    try:
+        app_ids = resolve_allowed_app_ids(repo)
+    except RuntimeError as exc:
+        return ApprovalResult(
+            ok=False, reason=CONFIG_ERROR, detail=" ".join(str(exc).split())
+        )
+    return verify_approval(repo, pr_number, token, sha=sha, allowed_app_ids=app_ids)
+
+
+def _pr_verify_approval(ns: argparse.Namespace, repo: str) -> int:
+    """rs pr verify-approval (#417): one line, exit 0 only on a pass.
+
+    Resolves the token itself so a missing token is one refusal line (the
+    shared helper prints a two-line hint). Never prints the token.
+    """
+    from .github_api import owner_of
+
+    token = token_from_repo(Path.cwd(), owner=owner_of(repo))
+    result = _check_approval(repo, ns.pr_number, token, sha=ns.sha)
+    if result.ok:
+        print(result.line())
+        return 0
+    print(result.line(), file=sys.stderr)
+    return 1
+
+
+def _pr_status(ns: argparse.Namespace, repo: str, token: str) -> int:
+    """rs pr status: POST /repos/{repo}/statuses/{sha} (#381 gate pilot)."""
+    import json as _json
+
+    try:
+        payload = commit_status_payload(
+            ns.state, ns.context, ns.description, ns.target_url
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    gate_context = str(payload["context"])
+    if (
+        gate_context.strip().casefold() in {c.casefold() for c in GATE_STATUS_CONTEXTS}
+        and not ns.allow_gate_context
+    ):
+        print(
+            f"error: --context {gate_context!r} is the merge gate's required check. "
+            "A status posted with a personal token is only for the gate test "
+            "(#383/#384: proving it does NOT satisfy the App-pinned check); it is "
+            "never a real approval. Pass --allow-gate-context if that is what you "
+            "are doing.",
+            file=sys.stderr,
+        )
+        return 2
+
+    sha = ns.sha.strip()
+    if is_full_sha(sha):
+        sha = sha.lower()
+    elif not is_short_sha(sha):
+        print(
+            "error: --sha must be 40 hex characters (or a short hex SHA of 4-39 "
+            f"characters), got {ns.sha!r}",
+            file=sys.stderr,
+        )
+        return 2
+    elif ns.dry_run:
+        print(
+            f"[dry-run] short SHA {sha!r} not resolved (dry-run sends nothing); "
+            "pass the full 40-char SHA for the exact path",
+            file=sys.stderr,
+        )
+    else:
+        resolved = commit_resolve_sha(repo, sha, token)
+        if resolved.returncode != 0:
+            reason = http_error_reason(resolved, f"cannot resolve SHA {sha!r}")
+            print(f"error: resolving {sha!r}: {reason}", file=sys.stderr)
+            return 1
+        print(f"Resolved {sha} -> {resolved.stdout}")
+        sha = resolved.stdout
+
+    endpoint = commit_status_endpoint(repo, sha)
+    if ns.dry_run:
+        print(f"[dry-run] POST {endpoint}")
+        for line in _json.dumps(payload, indent=2).splitlines():
+            print(f"[dry-run] {line}")
+        print("[dry-run] nothing sent")
+        print(_STATUS_NOT_CHECK_NOTE)
+        return 0
+
+    cp = commit_status_create(repo, sha, token, payload)
+    if cp.returncode != 0:
+        reason = http_error_reason(cp, "failed posting commit status")
+        print(f"error: POST {endpoint}: {reason}", file=sys.stderr)
+        return 1
+    try:
+        created = _json.loads(cp.stdout)
+    except _json.JSONDecodeError:
+        created = {}
+    if not isinstance(created, dict):
+        created = {}
+    creator = created.get("creator")
+    login = creator.get("login", "?") if isinstance(creator, dict) else "?"
+    print(
+        f"Status posted: {payload['context']}={payload['state']} on {sha} "
+        f"(id {created.get('id', '?')}, by {login})"
+    )
+    print(_STATUS_NOT_CHECK_NOTE)
+    return 0
 
 
 def _add_apply_target_args(parser: argparse.ArgumentParser) -> None:
@@ -701,12 +1032,46 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parent = argparse.ArgumentParser(add_help=False)
     _add_overwrite_policy_args(apply_parent)
 
+    def _add_gate_profile_args(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--gate",
+            choices=sorted(GATE_PROFILE_NAMES),
+            default=None,
+            help=(
+                "Bot merge-gate profile for the default-branch ruleset: required "
+                "approvals, dismiss stale reviews, last-push approval, and app-pinned "
+                "required checks (rook: rook-approved pinned to App 5973496; "
+                "check-sop, validate-pr and language CI checks pinned to GitHub "
+                "Actions App 15368). "
+                "Omit for the default profile."
+            ),
+        )
+        sub.add_argument(
+            "--approvals",
+            type=int,
+            default=None,
+            help="Override the gate profile's required approving review count",
+        )
+
+    def _add_no_code_quality_arg(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--no-code-quality",
+            action="store_true",
+            dest="no_code_quality",
+            help=(
+                "One-off: leave the code_quality rule out of the default-branch "
+                "ruleset (check prints SKIP instead of drift when it is missing; "
+                "apply sends the ruleset without it). For a lasting opt-out put "
+                "'code_quality: false' in the repo's .repo-scaffold.yml."
+            ),
+        )
+
     apply_cmd = subparsers.add_parser(
         "apply", help="Apply capabilities to an existing repo"
     )
     apply_sub = apply_cmd.add_subparsers(
         dest="apply_command",
-        metavar="{templates,ci,dependabot,backlog,rules,settings}",
+        metavar="{templates,ci,dependabot,backlog,rules,settings,gate}",
         required=True,
     )
 
@@ -812,6 +1177,51 @@ def build_parser() -> argparse.ArgumentParser:
         dest="do_apply",
         help="Execute commands instead of only printing them",
     )
+    _add_gate_profile_args(apply_rules)
+    _add_no_code_quality_arg(apply_rules)
+
+    apply_gate_cmd = apply_sub.add_parser(
+        "gate",
+        parents=[apply_parent],
+        help=(
+            "Preview or create/update a merge-gate ruleset on one branch "
+            "(reviews + app-pinned required checks only)"
+        ),
+    )
+    apply_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    apply_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    apply_gate_cmd.add_argument(
+        "--profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook)",
+    )
+    apply_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Override the profile's required approving review count",
+    )
+    apply_gate_cmd.add_argument(
+        "--apply",
+        action="store_true",
+        dest="do_apply",
+        help="Create/update the ruleset instead of only previewing it",
+    )
+    apply_gate_cmd.add_argument(
+        "--remove",
+        action="store_true",
+        help=(
+            "Delete the merge-gate ruleset apply gate made for --branch (exact "
+            "name and single target only); previews unless --apply"
+        ),
+    )
 
     apply_settings_cmd = apply_sub.add_parser(
         "settings",
@@ -832,10 +1242,15 @@ def build_parser() -> argparse.ArgumentParser:
     check = subparsers.add_parser(
         "check",
         help="Check GitHub settings/capabilities for drift",
+        description=(
+            "Exit codes for check rules/settings: 0 all checks pass, 1 drift found, "
+            "3 at least one check could not be verified. 3 outranks 1: if any check "
+            "is UNKNOWN the exit is 3 even when drift was also found."
+        ),
     )
     check_sub = check.add_subparsers(
         dest="check_command",
-        metavar="{rules,templates,settings,configs,credentials}",
+        metavar="{rules,templates,settings,configs,credentials,gate}",
         required=True,
     )
     check_rules = check_sub.add_parser(
@@ -852,6 +1267,49 @@ def build_parser() -> argparse.ArgumentParser:
         dest="all_repos",
         help="Target every repo in the local registry",
     )
+    _add_gate_profile_args(check_rules)
+    _add_no_code_quality_arg(check_rules)
+
+    check_gate_cmd = check_sub.add_parser(
+        "gate",
+        help=(
+            "Read-only: check the gate on one branch: the merge-gate ruleset, or "
+            "the managed default-branch ruleset when --branch is the default "
+            "branch (exit 0 clean, 1 drift or missing, 3 could not verify)"
+        ),
+    )
+    check_gate_cmd.add_argument(
+        "--repo", required=True, help="Target GitHub repo (owner/repo)"
+    )
+    check_gate_cmd.add_argument(
+        "--branch",
+        required=True,
+        help="Branch the gate ruleset targets (plain name, e.g. gate-pilot/base)",
+    )
+    check_gate_cmd.add_argument(
+        "--profile",
+        "--gate",
+        dest="profile",
+        choices=sorted(GATE_PROFILE_NAMES),
+        default="rook",
+        help="Gate profile (default: rook). --gate is an alias, matching apply rules",
+    )
+    check_gate_cmd.add_argument(
+        "--approvals",
+        type=int,
+        default=None,
+        help="Expected required approving review count (default: the profile's)",
+    )
+    check_gate_cmd.add_argument(
+        "--languages",
+        default=None,
+        help=(
+            "Comma-separated languages whose CI checks the default-branch ruleset "
+            "must require (only used when --branch is the default branch; "
+            "default: the repo's configured or detected languages)"
+        ),
+    )
+    _add_no_code_quality_arg(check_gate_cmd)
 
     check_templates_cmd = check_sub.add_parser(
         "templates",
@@ -929,7 +1387,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Rewrite offending entries: strip credentials from remote URLs and "
-            "unset any on-disk http.extraHeader (default: report only)"
+            "remove on-disk authorization headers (default: report only). Each "
+            "entry is changed in the file it came from, which can be an included "
+            "config file outside the repo"
         ),
     )
 
@@ -1493,6 +1953,18 @@ def build_parser() -> argparse.ArgumentParser:
     issue_create_cmd.add_argument(
         "--assignee", action="append", dest="assignees", metavar="USER"
     )
+    _add_template_check_args(issue_create_cmd, issue=True)
+
+    issue_template_cmd = issue_sub.add_parser(
+        "template",
+        help="Print the repo's issue template (the body create/update must follow)",
+    )
+    issue_template_cmd.add_argument("--repo", required=True)
+    issue_template_cmd.add_argument(
+        "--kind",
+        default=None,
+        help="Template name (e.g. ticket, epic). Default: ticket",
+    )
 
     issue_close_cmd = issue_sub.add_parser("close", help="Close an issue")
     issue_close_cmd.add_argument("--repo", required=True)
@@ -1551,6 +2023,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read body from a UTF-8 file (mutually exclusive with --body)",
     )
     issue_update_cmd.add_argument("--state", choices=["open", "closed"], default=None)
+    _add_template_check_args(issue_update_cmd, issue=True)
 
     issue_delete_cmd = issue_sub.add_parser(
         "delete", help="Permanently delete an issue"
@@ -1616,7 +2089,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_cmd = subparsers.add_parser("pr", help="Interact with GitHub pull requests")
     pr_sub = pr_cmd.add_subparsers(
         dest="pr_command",
-        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer}",
+        metavar="{list,view,comment,react,create,update,resolve-thread,merge,checks,annotations,rerun,review-threads,check-sop,reviews,list-comments,request-reviewer,wait,status}",
         required=True,
     )
 
@@ -1677,6 +2150,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", default="main", help="Target branch (default: main)"
     )
     pr_create_cmd.add_argument("--draft", action="store_true")
+    _add_template_check_args(pr_create_cmd, issue=False)
+
+    pr_template_cmd = pr_sub.add_parser(
+        "template",
+        help="Print the repo's PR template (the body create/update must follow)",
+    )
+    pr_template_cmd.add_argument("--repo", required=True)
+    pr_template_cmd.add_argument(
+        "--kind", default=None, help="Template name when the repo has several"
+    )
 
     pr_update_cmd = pr_sub.add_parser("update", help="Update an existing pull request")
     pr_update_cmd.add_argument("--repo", required=True)
@@ -1696,6 +2179,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Set PR state to open or closed",
     )
+    _add_template_check_args(pr_update_cmd, issue=False)
 
     pr_resolve_cmd = pr_sub.add_parser(
         "resolve-thread", help="Resolve a PR review thread"
@@ -1703,7 +2187,29 @@ def build_parser() -> argparse.ArgumentParser:
     pr_resolve_cmd.add_argument("--repo", required=True)
     pr_resolve_cmd.add_argument("--thread-id", required=True, dest="thread_id")
 
-    pr_merge_cmd = pr_sub.add_parser("merge", help="Merge a pull request")
+    pr_verify_cmd = pr_sub.add_parser(
+        "verify-approval",
+        help=(
+            "Exit 0 only if the PR head has a successful rook-approved check run "
+            "from an allowed App (#417)"
+        ),
+    )
+    pr_verify_cmd.add_argument("--repo", required=True)
+    pr_verify_cmd.add_argument("--pr-number", required=True, type=int, dest="pr_number")
+    pr_verify_cmd.add_argument(
+        "--sha",
+        default=None,
+        help="Refuse ('head moved') unless this is exactly the PR's current head",
+    )
+
+    pr_merge_cmd = pr_sub.add_parser(
+        "merge",
+        help=(
+            "Merge a pull request; refuses while a merge hold file exists "
+            "($AGENTS_ROOT/shared/MERGE-HOLD, #428), and unless `rs pr verify-approval` "
+            "passes on the current head, then pins the merge to that SHA (#417)"
+        ),
+    )
     pr_merge_cmd.add_argument("--repo", required=True)
     pr_merge_cmd.add_argument("--pr-number", required=True, type=int, dest="pr_number")
     pr_merge_cmd.add_argument(
@@ -1812,6 +2318,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max seconds to wait before giving up (default: 1800)",
     )
 
+    pr_status_cmd = pr_sub.add_parser(
+        "status",
+        help=(
+            "Post a commit status on a SHA (POST /repos/R/statuses/S). A commit "
+            "status is NOT a check run and cannot satisfy an App-pinned required check"
+        ),
+    )
+    pr_status_cmd.add_argument("--repo", required=True)
+    pr_status_cmd.add_argument(
+        "--sha",
+        required=True,
+        help="Commit SHA: 40 hex chars, or a short SHA resolved via the API",
+    )
+    pr_status_cmd.add_argument(
+        "--context", required=True, help="Status context, e.g. rook-approved"
+    )
+    pr_status_cmd.add_argument(
+        "--state",
+        required=True,
+        choices=list(COMMIT_STATUS_STATES),
+    )
+    pr_status_cmd.add_argument("--description", default=None)
+    pr_status_cmd.add_argument("--target-url", dest="target_url", default=None)
+    pr_status_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        help="Print the exact request and send nothing",
+    )
+    pr_status_cmd.add_argument(
+        "--allow-gate-context",
+        action="store_true",
+        dest="allow_gate_context",
+        help=(
+            "Allow a gate context such as rook-approved (refused by default: it is "
+            "the merge gate; a personal-token status is only for the gate test)"
+        ),
+    )
+
     branch_cmd = subparsers.add_parser("branch", help="Manage GitHub branches")
     branch_sub = branch_cmd.add_subparsers(
         dest="branch_command",
@@ -1873,14 +2418,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auth_sub = auth_cmd.add_subparsers(
         dest="auth_command",
-        metavar="{configure}",
+        metavar="{configure,git-credential}",
         required=True,
     )
     auth_configure = auth_sub.add_parser(
         "configure",
         help=(
-            "Configure git credential-store from .env GH_TOKEN, "
-            "bypassing Windows Credential Manager (GCM)"
+            "Let git sign in to github.com with the .env GH_TOKEN through rs, "
+            "without storing it, bypassing Windows Credential Manager (GCM)"
         ),
     )
     auth_configure.add_argument(
@@ -1889,6 +2434,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="auth_path",
         help="Path to a git working tree (default: current directory)",
     )
+
+    auth_git_credential = auth_sub.add_parser(
+        "git-credential",
+        help="Called by git itself after `auth configure`: hands over the token",
+    )
+    auth_git_credential.add_argument("--path", default=None, dest="auth_path")
+    auth_git_credential.add_argument("operation", help="get, store or erase")
 
     workspace_cmd = subparsers.add_parser(
         "workspace", help="Manage per-branch git worktrees under repos/"
@@ -1933,8 +2485,8 @@ def build_parser() -> argparse.ArgumentParser:
     ws_configure_auth = workspace_sub.add_parser(
         "configure-auth",
         help=(
-            "Configure git credential-store from .env GH_TOKEN, "
-            "bypassing Windows Credential Manager (GCM)"
+            "Let git sign in to github.com with the .env GH_TOKEN through rs, "
+            "without storing it, bypassing Windows Credential Manager (GCM)"
         ),
     )
     ws_configure_auth.add_argument(
@@ -2128,12 +2680,41 @@ def _make_stdio_unicode_safe() -> None:
             continue
 
 
+# Exit code when at least one settings check could not be read (403/404/error).
+# Distinct from 1 (drift found) so CI and callers never mistake it for clean (#382).
+EXIT_COULD_NOT_VERIFY = 3
+
+
+def _settings_check_exit_code(*, failed: int, unverified: int, errors: int) -> int:
+    if unverified:
+        return EXIT_COULD_NOT_VERIFY
+    if failed or errors:
+        return 1
+    return 0
+
+
+def _print_unverified(summary: SettingsCheckSummary) -> None:
+    if summary.unverified:
+        print(f"  checks unverified: {len(summary.unverified)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     _make_stdio_unicode_safe()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if list(raw_argv[:2]) == ["auth", "git-credential"]:
+        return _dispatch_git_credential(build_parser().parse_args(raw_argv))
     _seed_env_from_dotenv(Path.cwd() / ".env")
     parser = build_parser()
     ns = parser.parse_args(_normalize_argv(argv))
+    global _CURRENT_ARGV
+    _CURRENT_ARGV = list(argv) if argv is not None else sys.argv[1:]
     _seed_env_for_parsed_mode(ns)
+
+    from .readonly_guard import enforce as _enforce_read_only
+
+    refused = _enforce_read_only(ns)
+    if refused is not None:
+        return refused
 
     if ns.mode == "create":
         repo_name_hint = (
@@ -2431,6 +3012,14 @@ def main(argv: list[str] | None = None) -> int:
         if ns.auth_check:
             try:
                 login = resolve_authenticated_login(repo_dir)
+                project_access = None
+                if effective_project_number is not None or effective_project_title:
+                    project_access = preflight_project_access(
+                        repo_dir=repo_dir,
+                        repo=target_repo,
+                        project_owner=ns.project_owner,
+                        project_number=effective_project_number,
+                    )
                 project_target = resolve_project_target_for_auth_check(
                     repo_dir=repo_dir,
                     repo=target_repo,
@@ -2442,6 +3031,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(str(exc), file=sys.stderr)
                 return 1
             print(f"GitHub auth OK: {login}")
+            if project_access is not None:
+                print(f"GitHub Projects permission OK: {project_access.message}")
             if project_target is not None:
                 print(f"GitHub project access OK: {project_target}")
             return 0
@@ -2577,15 +3168,77 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  required status checks: {', '.join(langs)}")
         return 0
 
+    if ns.mode == "apply" and ns.apply_command == "gate":
+        preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
+        if ns.remove:
+            if ns.approvals is not None:
+                print("--approvals cannot be used with --remove.", file=sys.stderr)
+                return 2
+            try:
+                gate_removal = remove_gate_ruleset(
+                    repo_dir=Path.cwd(),
+                    repo=ns.repo,
+                    branch=ns.branch,
+                    dry_run=preview_only,
+                    out=print,
+                )
+            except RuntimeError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print()
+            print("Summary:")
+            print(f"  repo: {gate_removal.repo}")
+            print(f"  branch: {gate_removal.branch}")
+            print(f"  ruleset: {gate_removal.ruleset_name}")
+            print(f"  action: {gate_removal.action}")
+            if preview_only:
+                print("  mode: dry-run")
+            return 0
+        try:
+            gate_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert gate_profile is not None
+            gate_profile = _gate_for_repo(gate_profile, Path.cwd(), str(ns.repo))
+            assert gate_profile is not None
+            gate_result = apply_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=gate_profile,
+                dry_run=preview_only,
+                out=print,
+            )
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_result.repo}")
+        print(f"  branch: {gate_result.branch}")
+        print(f"  ruleset: {gate_result.ruleset_name}")
+        print(f"  action: {gate_result.action}")
+        print(f"  drift items: {len(gate_result.drifts)}")
+        if preview_only:
+            print("  mode: dry-run")
+        return 0
+
     if ns.mode == "apply" and ns.apply_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            rules_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         preview_only = not ns.do_apply or getattr(ns, "dry_run", False)
         failures = 0
         for target_repo, repo_dir in targets:
             try:
+                target_gate = _gate_for_repo(rules_gate, repo_dir, target_repo)
+                gate_kwargs: dict[str, Any] = (
+                    {"gate": target_gate} if target_gate else {}
+                )
                 apply_repository_settings(
                     repo_dir=repo_dir,
                     repo=target_repo,
@@ -2597,6 +3250,10 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **_code_quality_kwargs(
+                        repo_dir, target_repo, flag=ns.no_code_quality
+                    ),
+                    **gate_kwargs,
                 )
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
@@ -2614,14 +3271,76 @@ def main(argv: list[str] | None = None) -> int:
             print("  settings applied: True")
         return 1 if failures else 0
 
+    if ns.mode == "check" and ns.check_command == "gate":
+        try:
+            check_profile = resolve_gate_profile(ns.profile, approvals=ns.approvals)
+            assert check_profile is not None
+            check_profile = _gate_for_repo(check_profile, Path.cwd(), str(ns.repo))
+            assert check_profile is not None
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        check_languages: list[str] | Callable[[], list[str]]
+        if ns.languages:
+            check_languages = list(_parse_languages_or_die(parser, ns.languages))
+        else:
+            # Resolved only when --branch is the default branch.
+            check_repo = str(ns.repo)
+
+            def check_languages() -> list[str]:
+                return resolve_languages_for_repo(
+                    Path.cwd(),
+                    check_repo,
+                    warn=lambda line: print(line, file=sys.stderr),
+                )
+
+        try:
+            gate_check = check_gate_ruleset(
+                repo_dir=Path.cwd(),
+                repo=ns.repo,
+                branch=ns.branch,
+                gate=check_profile,
+                out=print,
+                languages=check_languages,
+                **_code_quality_kwargs(
+                    Path.cwd(), str(ns.repo), flag=ns.no_code_quality
+                ),
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except RuntimeError as exc:
+            print(f"UNKNOWN gate ruleset: could not verify: {exc}")
+            return 3
+        print()
+        print("Summary:")
+        print(f"  repo: {gate_check.repo}")
+        print(f"  branch: {gate_check.branch}")
+        print(f"  ruleset: {gate_check.ruleset_name}")
+        print(f"  found: {gate_check.found}")
+        print(f"  drift items: {len(gate_check.drifts)}")
+        if gate_check.unknowns:
+            print(f"  checks unverified: {len(gate_check.unknowns)}")
+        return gate_check.exit_code
+
     if ns.mode == "check" and ns.check_command == "rules":
         targets, targets_error = _resolve_repo_targets(ns)
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
+        try:
+            check_gate = resolve_gate_profile(ns.gate, approvals=ns.approvals)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         total_failed = 0
+        total_unverified = 0
         for target_repo, repo_dir in targets:
             try:
+                target_check_gate = _gate_for_repo(check_gate, repo_dir, target_repo)
+                check_gate_kwargs: dict[str, Any] = (
+                    {"gate": target_check_gate} if target_check_gate else {}
+                )
                 check_summary: SettingsCheckSummary = check_repository_settings(
                     repo_dir=repo_dir,
                     repo=target_repo,
@@ -2631,7 +3350,15 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **_code_quality_kwargs(
+                        repo_dir, target_repo, flag=ns.no_code_quality
+                    ),
+                    **check_gate_kwargs,
                 )
+            except CouldNotVerifyError as exc:
+                print(f"could not verify {target_repo}: {exc}", file=sys.stderr)
+                total_unverified += 1
+                continue
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 total_failed += 1
@@ -2643,9 +3370,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  checks passed: {check_summary.passed}")
             print(f"  checks failed: {check_summary.failed}")
             print(f"  checks skipped: {check_summary.skipped}")
+            _print_unverified(check_summary)
             print(f"  drift items: {len(check_summary.drifts)}")
             total_failed += check_summary.failed
-        return 1 if total_failed > 0 else 0
+            total_unverified += len(check_summary.unverified)
+        return _settings_check_exit_code(
+            failed=total_failed, unverified=total_unverified, errors=0
+        )
 
     if ns.mode == "check" and ns.check_command == "templates":
         targets, targets_error = _resolve_repo_targets(ns)
@@ -2688,7 +3419,11 @@ def main(argv: list[str] | None = None) -> int:
                 repo=ns.repo,
                 out=print,
                 languages=list(langs) if langs else None,
+                **_code_quality_kwargs(Path.cwd(), ns.repo),
             )
+        except CouldNotVerifyError as exc:
+            print(f"could not verify {ns.repo}: {exc}", file=sys.stderr)
+            return EXIT_COULD_NOT_VERIFY
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -2701,8 +3436,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  checks passed: {settings_summary.passed}")
         print(f"  checks failed: {settings_summary.failed}")
         print(f"  checks skipped: {settings_summary.skipped}")
+        _print_unverified(settings_summary)
         print(f"  drift items: {len(settings_summary.drifts)}")
-        return 1 if settings_summary.failed > 0 else 0
+        return _settings_check_exit_code(
+            failed=settings_summary.failed,
+            unverified=len(settings_summary.unverified),
+            errors=0,
+        )
 
     if ns.mode == "check" and ns.check_command == "configs":
         targets, targets_error = _resolve_repo_targets(ns)
@@ -2743,33 +3483,39 @@ def main(argv: list[str] | None = None) -> int:
         if targets_error:
             print(targets_error, file=sys.stderr)
             return 2
-        total_findings = 0
-        read_errors = 0
+        failed = False
         for target_repo, repo_dir in targets:
-            creds_summary: CredentialsCheckSummary = check_repository_credentials(
+            creds: CredentialsCheckSummary = check_repository_credentials(
                 repo_dir=repo_dir,
                 repo=target_repo,
                 fix=ns.fix,
                 out=print,
             )
-            if creds_summary.skipped:
-                print(f"SKIP  {target_repo} ({creds_summary.skipped})")
+            if creds.skipped:
+                print(f"SKIP  {target_repo} ({creds.skipped})")
+                # Fine under --all; a repo asked for by name was not checked.
+                failed = failed or not ns.all_repos
                 continue
-            for message in creds_summary.errors:
+            for message in creds.errors:
                 print(f"ERROR {target_repo}: {message}", file=sys.stderr)
-                read_errors += 1
-            if creds_summary.clean:
+            if creds.clean:
                 print(f"PASS  {target_repo}")
                 continue
-            for finding in creds_summary.findings:
+            for finding in creds.findings:
                 print(f"  {finding.key} = {finding.detail}")
                 print(f"    in {finding.config_path}")
-            if ns.fix:
-                print(f"FIXED {target_repo} ({len(creds_summary.fixed)} entrie(s))")
-            else:
-                print(f"FOUND {target_repo} ({len(creds_summary.findings)} entrie(s))")
-                total_findings += len(creds_summary.findings)
-        return 1 if (total_findings > 0 or read_errors) else 0
+                if finding.manual:
+                    print(f"    fix this one by hand: {finding.manual}")
+            if creds.fixed:
+                print(f"FIXED {target_repo} ({len(creds.fixed)} found before)")
+            for finding in creds.remaining:
+                print(f"FAILED {target_repo}: {finding.key} is still there")
+                print(f"    in {finding.config_path}")
+            if creds.findings and not ns.fix:
+                print(f"FOUND {target_repo} ({len(creds.findings)})")
+            if creds.errors or creds.remaining or not ns.fix:
+                failed = True
+        return 1 if failed else 0
 
     if ns.mode == "repo" and ns.repo_command == "register":
         entry: RegistryEntry = register_repo(ns.repo, ns.path, ns.notes)
@@ -2881,6 +3627,7 @@ def main(argv: list[str] | None = None) -> int:
 
         drifted: list[tuple[str, Path]] = []
         errors = 0
+        unverified = 0
         for target_repo, repo_dir in targets:
             try:
                 drift_summary: SettingsCheckSummary = check_repository_settings(
@@ -2894,21 +3641,36 @@ def main(argv: list[str] | None = None) -> int:
                             warn=lambda line: print(line, file=sys.stderr),
                         )
                     ),
+                    **_code_quality_kwargs(repo_dir, target_repo),
                 )
+            except CouldNotVerifyError as exc:
+                print(f"could not verify {target_repo}: {exc}", file=sys.stderr)
+                unverified += 1
+                continue
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 errors += 1
                 continue
-            print(
-                f"  {target_repo}: {drift_summary.failed} drifted, {len(drift_summary.drifts)} drift items"
-            )
+            line = f"  {target_repo}: {drift_summary.failed} drifted, {len(drift_summary.drifts)} drift items"
+            if drift_summary.unverified:
+                line += f", {len(drift_summary.unverified)} could not verify"
+            print(line)
+            unverified += len(drift_summary.unverified)
             if drift_summary.failed > 0:
                 drifted.append((target_repo, repo_dir))
 
         if not drifted:
             print()
-            print("No drift found. Nothing to apply.")
-            return 1 if errors else 0
+            if unverified:
+                print(
+                    f"No drift found in the checks that could be read; {unverified} "
+                    "could not be verified. Nothing to apply."
+                )
+            else:
+                print("No drift found. Nothing to apply.")
+            return _settings_check_exit_code(
+                failed=0, unverified=unverified, errors=errors
+            )
 
         print()
         applied = 0
@@ -2930,6 +3692,7 @@ def main(argv: list[str] | None = None) -> int:
                         target_repo,
                         warn=lambda line: print(line, file=sys.stderr),
                     ),
+                    **_code_quality_kwargs(repo_dir, target_repo),
                 )
                 applied += 1
             except RuntimeError as exc:
@@ -2941,7 +3704,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  repos checked: {len(targets)}")
         print(f"  repos drifted: {len(drifted)}")
         print(f"  repos applied: {applied}")
-        return 1 if errors else 0
+        if unverified:
+            print(f"  checks unverified: {unverified}")
+        return _settings_check_exit_code(failed=0, unverified=unverified, errors=errors)
 
     if ns.mode == "sync" and ns.sync_command == "templates":
         targets, targets_error = _resolve_repo_targets(ns)
@@ -3479,7 +4244,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.issue_command == "list":
             cp = issue_list(target_repo, token, state=ns.state, label=ns.label)
@@ -3498,12 +4265,28 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  #{i['number']} [{i['state']}] {i['title']}{suffix}")
             return 0
 
+        if ns.issue_command == "template":
+            return _print_template(target_repo, token, "issue", ns.kind)
+
         if ns.issue_command == "create":
+            checked_body, gate_rc = gate_body(
+                repo=target_repo,
+                token=token,
+                kind="issue",
+                body=_resolve_body(ns.body, ns.body_file) or "",
+                action="create issue",
+                template=ns.template,
+                labels=ns.labels,
+                skip=ns.skip_template_check,
+                reason=ns.skip_reason,
+            )
+            if checked_body is None:
+                return gate_rc
             cp = issue_create(
                 target_repo,
                 ns.title,
                 token,
-                body=_resolve_body(ns.body, ns.body_file) or "",
+                body=checked_body,
                 labels=ns.labels,
                 assignees=ns.assignees,
             )
@@ -3571,6 +4354,19 @@ def main(argv: list[str] | None = None) -> int:
             if ns.title is None and resolved_body is None and ns.state is None:
                 print("Provide at least --title, --body, or --state.", file=sys.stderr)
                 return 2
+            if resolved_body is not None:
+                resolved_body, gate_rc = gate_body(
+                    repo=target_repo,
+                    token=token,
+                    kind="issue",
+                    body=resolved_body,
+                    action=f"update issue #{ns.issue_number}",
+                    template=ns.template,
+                    skip=ns.skip_template_check,
+                    reason=ns.skip_reason,
+                )
+                if resolved_body is None:
+                    return gate_rc
             cp = issue_update(
                 target_repo,
                 ns.issue_number,
@@ -3690,7 +4486,11 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        if ns.pr_command == "verify-approval":
+            return _pr_verify_approval(ns, target_repo)
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.pr_command == "list":
             cp = pr_list(target_repo, token)
@@ -3771,11 +4571,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        if ns.pr_command == "template":
+            return _print_template(target_repo, token, "pr", ns.kind)
+
         if ns.pr_command == "create":
+            checked_body, gate_rc = gate_body(
+                repo=target_repo,
+                token=token,
+                kind="pr",
+                body=_resolve_body(ns.body, ns.body_file) or "",
+                action="create PR",
+                skip=ns.skip_template_check,
+                reason=ns.skip_reason,
+            )
+            if checked_body is None:
+                return gate_rc
             cp = pr_create(
                 target_repo,
                 title=ns.title,
-                body=_resolve_body(ns.body, ns.body_file) or "",
+                body=checked_body,
                 head=ns.head,
                 base=ns.base,
                 token=token,
@@ -3797,6 +4611,18 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            if resolved_body is not None:
+                resolved_body, gate_rc = gate_body(
+                    repo=target_repo,
+                    token=token,
+                    kind="pr",
+                    body=resolved_body,
+                    action=f"update PR #{ns.pr_number}",
+                    skip=ns.skip_template_check,
+                    reason=ns.skip_reason,
+                )
+                if resolved_body is None:
+                    return gate_rc
             cp = pr_update(
                 target_repo,
                 pr_number=ns.pr_number,
@@ -3814,9 +4640,65 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.pr_command == "merge":
-            cp = pr_merge(target_repo, ns.pr_number, token, method=ns.method)
+            hold = active_merge_hold()
+            if hold is not None:
+                print(merge_hold_refusal(hold), file=sys.stderr)
+                return 1
+            approval = _check_approval(target_repo, ns.pr_number, token, sha=None)
+            if not approval.ok:
+                print(f"merge {approval.line()}", file=sys.stderr)
+                return 1
+            print(approval.line())
+            # #434: CI green and every review thread SOP-complete, at the same head.
+            sha = approval.sha or ""
+            if not sha:
+                print(
+                    "merge refused: no head sha from the approval check",
+                    file=sys.stderr,
+                )
+                return 1
+            cp_ci = commit_checks(target_repo, sha, token)
+            runs = parse_json_list(cp_ci.stdout) if cp_ci.returncode == 0 else None
+            if runs is None:
+                reason = cp_ci.stderr.strip() or "could not read CI runs"
+                print(f"merge refused: CI: {reason}", file=sys.stderr)
+                return 1
+            ci = evaluate_ci(runs, sha)
+            if not ci.ok:
+                print(f"merge {ci.line('CI at ' + sha[:12])}", file=sys.stderr)
+                return 1
+            print(ci.line("CI at " + sha[:12]))
+            owner, _, repo_name = target_repo.partition("/")
+            cp_sop = pr_check_sop(owner, repo_name, ns.pr_number, token)
+            threads = parse_json_list(cp_sop.stdout) if cp_sop.returncode == 0 else None
+            if threads is None:
+                reason = cp_sop.stderr.strip() or "could not read review threads"
+                print(f"merge refused: check-sop: {reason}", file=sys.stderr)
+                return 1
+            sop = evaluate_sop(threads)
+            if not sop.ok:
+                print(f"merge {sop.line('check-sop')}", file=sys.stderr)
+                return 1
+            print(sop.line("check-sop"))
+            # #446: last step before the merge, so the audit sees the freshest checks.
+            audit = run_audit_gate(target_repo, ns.pr_number)
+            if not audit.ok:
+                print(audit.line(), file=sys.stderr)
+                return 1
+            print(audit.line())
+            cp = pr_merge(
+                target_repo,
+                ns.pr_number,
+                token,
+                method=ns.method,
+                sha=approval.sha,
+            )
             if cp.returncode not in (0, 200):
-                print(cp.stderr.strip() or "Failed merging PR.", file=sys.stderr)
+                # 409 here means the head moved after the approval check.
+                print(
+                    github_http_error_reason(cp, "Failed merging PR."),
+                    file=sys.stderr,
+                )
                 return 1
             result = _json.loads(cp.stdout)
             print(f"PR #{ns.pr_number} merged: {result.get('message', 'OK')}")
@@ -3836,7 +4718,12 @@ def main(argv: list[str] | None = None) -> int:
                 for r in runs:
                     status = r.get("status", "?")
                     conclusion = r.get("conclusion") or status
-                    print(f"  {r.get('name', '?')}: {conclusion}")
+                    url = (
+                        f"  {r['html_url']}"
+                        if r.get("source") == "actions" and r.get("html_url")
+                        else ""
+                    )
+                    print(f"  {r.get('name', '?')}: {conclusion}{url}")
             return 0
 
         if ns.pr_command == "annotations":
@@ -4035,6 +4922,9 @@ def main(argv: list[str] | None = None) -> int:
             print(cp.stderr.strip(), file=sys.stderr)
             return cp.returncode
 
+        if ns.pr_command == "status":
+            return _pr_status(ns, target_repo, token)
+
     if ns.mode == "branch":
         import json as _json
 
@@ -4045,7 +4935,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.branch_command == "create":
             cp = branch_create(target_repo, ns.name, token, base=ns.base)
@@ -4085,7 +4977,9 @@ def main(argv: list[str] | None = None) -> int:
             print(repo_error, file=sys.stderr)
             return 2
         assert target_repo is not None
-        token = token_from_repo(Path.cwd()) or ""
+        token = _token_for_target_repo(target_repo)
+        if token is None:
+            return 2
 
         if ns.label_command == "list":
             cp = label_list(target_repo, token)

@@ -239,9 +239,56 @@ Behavior:
 - checks secret scanning and push protection
 - checks Dependabot alerts and Dependabot security updates
 - checks private vulnerability reporting for public repos
+- reads the `enabled` field for Dependabot security updates and private vulnerability
+  reporting: GitHub answers `200` for both whether the feature is on or off, so `true`
+  passes, `false` is drift, and a missing or non-boolean field is `UNKNOWN … could not
+  verify`. Dependabot alerts use the status code (`204` on, `404` off)
 - returns non-zero when drift is found
+- never prints `PASS` for a check whose data could not be read: a 403 (for example
+  rulesets on a private personal repo without GitHub Pro), an unexpected 404, a network
+  error or a bad response prints `UNKNOWN <check>: could not verify: <reason>` instead
+- exit codes: `0` all checks pass, `1` drift found, `3` at least one check could not be
+  verified (wins over `1`, so CI never treats a partly unread repo as clean). The same
+  applies to the check half of `sync rules`
 
 If `--repo` is omitted, resolves from `GH_REPO` or `GITHUB_ORG` + `GITHUB_REPO` from env/`.env`.
+
+### Bot merge gate (`--gate`, `apply gate`)
+
+The `rook` gate profile makes merges wait for Rook's GitHub App (`rook-meowy-review`, App ID 5973496):
+
+- `required_approving_review_count: 1` (override with `--approvals N`), stale-review dismissal on, last-push approval on, unattributed-change approval on (sent explicitly; GitHub defaults it to true). With `--approvals 0` both last-push and unattributed-change approval are sent false, so only the pinned `rook-approved` check gates the merge
+- required status check `rook-approved` pinned to `integration_id: 5973496`, so only a check run from that App satisfies it
+- required status checks `check-sop` and `validate-pr` pinned to `integration_id: 15368` (the `github-actions` App), so a commit status posted with a personal token cannot satisfy them. This applies to every gate command (`apply rules --gate`, `apply gate`, `check rules --gate`, `check gate`); a missing pin or a pin to another App is drift. Without `--gate` they stay unpinned
+- every language CI required check (`python (lint)`, `python (type)`, `python (coverage)`, `go`, `react`) pinned to `integration_id: 15368` too (#400), in the default-branch payload and in the merge-gate payload whenever it requires one (the `rook` merge gate requires none today). `check gate` and `check rules --gate` report an unpinned language check, or one pinned to another App, as drift. Without `--gate` the payload is byte-identical to before (`tests/fixtures/no_gate_ruleset_payloads.json`)
+- `bypass_actors: []`: nobody can bypass the gate. It is sent on every create and update, so an update also removes actors added by hand
+- a repo's own required checks (#381): a repo that does not run RepoScaffold's CI (no `check-sop`, `validate-pr` or language jobs) lists its own checks in a top-level `gate:` section of its `.repo-scaffold.yml`. Under `--gate`, that list replaces `check-sop`, `validate-pr` and the language CI checks in every gate command (`apply rules`, `apply gate`, `check rules`, `check gate`). Each check is pinned to GitHub Actions (15368), or to another App with `name@<integration_id>`. The profile's own `rook-approved@5973496` always stays and may not be listed. `code_scanning: false` leaves the CodeQL `code_scanning` rule out and skips code scanning default setup (printed as a `SKIP` line); a missing rule is then not drift. The section is read only from a clone whose remote is exactly `OWNER/REPO`, like `code_quality: false`. An empty list, a duplicate or a non-numeric pin is an error, never a silent fallback. Without `--gate`, `apply rules` and `check rules` refuse a repo with a `gate:` section (exit 1), because the built-in checks would block every merge there:
+
+```yaml
+gate:
+  required_checks:
+    - scripts
+    - linked-ticket@15368
+  code_scanning: false
+```
+
+```bash
+# Preview the default-branch ruleset with the gate profile (no writes)
+poetry run repo-scaffold apply rules --repo OWNER/REPO --gate rook --dry-run
+# Report drift on every gate field
+poetry run repo-scaffold check rules --repo OWNER/REPO --gate rook
+# Gate one branch only (pilot); previews unless --apply, idempotent on re-run
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --apply
+# Pilot cleanup: remove that branch's gate ruleset (previews unless --apply)
+poetry run repo-scaffold apply gate --repo OWNER/REPO --branch gate-pilot/base --remove --apply
+# Read-only check of that branch's gate ruleset (exit 0 clean, 1 drift/missing, 3 could not verify)
+poetry run repo-scaffold check gate --repo OWNER/REPO --branch gate-pilot/base [--approvals N]
+# Same check on the default branch: reads the managed default-branch ruleset
+poetry run repo-scaffold check gate --repo OWNER/REPO --branch main [--languages go,python] [--approvals N]
+```
+
+`apply gate` manages a separate ruleset named `merge-gate <branch> (managed by repo-scaffold)` with only the pull-request and required-check rules. It targets exactly `refs/heads/<branch>`: it refuses the repo's default branch (use `apply rules --gate` there), patterns (`* ? [ ]`), `~DEFAULT_BRANCH`/`~ALL` and `refs/` prefixes, and never edits any other ruleset. It creates it if missing, updates it in place on drift, and does nothing when it already matches. Any bypass actor counts as drift, for `apply gate` and for `check rules --gate`. GitHub only returns `bypass_actors` to tokens that can manage rulesets; when it is missing the report says `UNKNOWN`, never unchanged (and `check rules` exits non-zero). Without `--gate`, `apply rules` and `check rules` behave exactly as before. `apply gate --remove` deletes only the ruleset with our exact name whose single target is `refs/heads/<branch>`. Without `--apply` it prints the ruleset id it would delete. No match exits 0 with `nothing to remove`. A ruleset with our name that targets anything else (other refs, extra includes or excludes, `~DEFAULT_BRANCH`, a non-branch target) is refused with exit 1, and nothing changes. `check gate` is read-only (GET requests only). It reads the repo's default branch first. On a non-default branch it finds the ruleset the same way as `--remove` and compares it with the same payload and drift logic as `apply gate`. When `--branch` is the default branch, it checks `default-branch (managed by repo-scaffold)` against the payload `apply rules --gate` sends, using the same drift logic and exit codes. The expected language CI checks come from `--languages`, or else from the repo's config and detection, like `check rules`. In both cases it prints enforcement, target refs, `bypass_actors`, the integration_id of each pinned check (`check-sop`, `validate-pr`, `rook-approved`, and each pinned language CI check) and the required approval count, `require_last_push_approval` and `require_extra_approval_for_unattributed_changes` (`--approvals N` sets the expected count; default is the profile's). On the default branch, a ruleset with no `code_quality` rule is drift (exit 1), for `check gate` and `check rules`, unless the repo opts out (#403). The lasting opt-out is a top-level `code_quality: false` in the repo's own `.repo-scaffold.yml`; it is read only when the working directory (or registered path) is a clone whose git remote is exactly that `owner/repo` (not a substring match), so the exception lives in the repo and goes through a PR. `--no-code-quality` on `check gate`, `check rules` and `apply rules` is a one-off override. With either, check prints `SKIP  code_quality: disabled by .repo-scaffold.yml` (or `by --no-code-quality`) and compares the rest of the ruleset with the payload without code_quality; `apply rules` sends that payload directly. A `code_quality` rule that is present but wrong is drift in all cases. Without an opt-out, `apply rules` still falls back when GitHub rejects code_quality, and its warning tells you to add `code_quality: false` to `.repo-scaffold.yml`. `--gate` is an alias for `--profile` on `check gate`. Exit 0 = no drift, 1 = drift (each field listed) or no ruleset, 3 = could not verify (a failed or unreadable read, or `bypass_actors` not returned); 3 wins over 1. Any condition other than `ref_name` (e.g. `repository_name`) is drift for both `check gate` and `apply gate`. A 403 "Upgrade to GitHub Pro" from the rulesets API reports `rulesets unavailable: private repo on Free plan`.
 
 ### `project`
 
@@ -299,13 +346,26 @@ Query and manage GitHub issues.
 ```bash
 poetry run repo-scaffold issue list --repo OWNER/REPO [--state open|closed|all] [--label LABEL] [--json]
 poetry run repo-scaffold issue view --repo OWNER/REPO --issue-number N [--json]
-poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT"] [--label L] [--assignee U]
+poetry run repo-scaffold issue create --repo OWNER/REPO --title "TITLE" [--body "TEXT" | --body-file F] [--template ticket|epic] [--label L] [--assignee U]
+poetry run repo-scaffold issue template --repo OWNER/REPO [--kind ticket|epic]
 poetry run repo-scaffold issue close --repo OWNER/REPO --issue-number N
 poetry run repo-scaffold issue update --repo OWNER/REPO --issue-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold issue comment --repo OWNER/REPO --issue-number N --body "TEXT"
 poetry run repo-scaffold issue label --repo OWNER/REPO --issue-number N [--add L] [--remove L]
 poetry run repo-scaffold issue assign --repo OWNER/REPO --issue-number N [--add USER] [--remove USER]
 ```
+
+**Body check (#359).** `issue create`, `issue update --body`, `pr create` and `pr update --body`
+check the body against the target repo's issue/PR templates *before* any write to GitHub.
+Every `## ` heading of the template must be present and in order (emoji/case ignored),
+an Acceptance Criteria section needs at least one `- [ ]` item, and every literal heading
+the repo's `validate-issue.yml` / `validate-pr.yml` Action requires must appear verbatim.
+Text inside `<!-- ... -->` comments does not count, so a commented-out template does not pass.
+On failure the command exits 2, lists the missing sections and sends nothing. A repo
+without templates is checked against repo-scaffold's bundled templates. `issue template` /
+`pr template` print the exact template to start from. Bypass only with
+`--skip-template-check --reason "why"` (alias `--skip-body-check`); the reason is required
+and is appended to the body so the bypass is visible on GitHub.
 
 ---
 
@@ -316,13 +376,40 @@ Query and manage GitHub pull requests.
 ```bash
 poetry run repo-scaffold pr list --repo OWNER/REPO [--json]
 poetry run repo-scaffold pr view --repo OWNER/REPO --pr-number N [--json]
-poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT"] [--draft]
+poetry run repo-scaffold pr create --repo OWNER/REPO --title "TITLE" --head BRANCH [--base main] [--body "TEXT" | --body-file F] [--draft]
+poetry run repo-scaffold pr template --repo OWNER/REPO
 poetry run repo-scaffold pr update --repo OWNER/REPO --pr-number N [--title "TITLE"] [--body "TEXT"]
 poetry run repo-scaffold pr comment --repo OWNER/REPO --pr-number N --body "TEXT" [--reply-to COMMENT_ID]
 poetry run repo-scaffold pr resolve-thread --repo OWNER/REPO --thread-id THREAD_ID
+poetry run repo-scaffold pr verify-approval --repo OWNER/REPO --pr-number N [--sha SHA]
 poetry run repo-scaffold pr merge --repo OWNER/REPO --pr-number N [--method squash|merge|rebase]
 poetry run repo-scaffold pr checks --repo OWNER/REPO --pr-number N [--json]
+poetry run repo-scaffold pr status --repo OWNER/REPO --sha SHA --context CONTEXT --state success|failure|pending|error [--description TEXT] [--target-url URL] [--dry-run] [--allow-gate-context]
 ```
+
+`pr status` posts a **commit status** (`POST /repos/OWNER/REPO/statuses/SHA`). `--sha` takes 40 hex characters, or a short SHA that it resolves and prints first; `--dry-run` prints the exact method, path and JSON and sends nothing (a short SHA stays unresolved in dry-run). HTTP errors print one line and exit 1. **A commit status is not a check run, so it can never satisfy a required check pinned to an App `integration_id`** (such as `rook-approved` under `--gate rook`), even with the same context name. That is what the gate pilot (#384) proves: a `rook-approved` status posted with a PAT leaves the merge blocked. Because `rook-approved` is the merge gate's own context, `pr status` refuses it (exit 2, nothing sent, dry-run included) unless you pass `--allow-gate-context`; a status posted with a personal token is only for that gate test, never a real approval. Other contexts need no flag.
+
+`pr verify-approval` (#417) exits 0 only if the PR's **current head** has a successful `rook-approved` **check run** from an allowed GitHub App. Comments never count. It reads `GET /repos/OWNER/REPO/pulls/N` for the head SHA, then every page of `GET /repos/OWNER/REPO/commits/SHA/check-runs?check_name=rook-approved&filter=all`. It keeps only runs whose `app.id` (never the slug) is in the allowed set, takes the newest by `completed_at`, and passes only on `status: completed` + `conclusion: success`. A run that has not completed counts as the newest, so a re-review in progress refuses. A pass prints one stdout line, `approved: sha=SHA check_run=ID app=APP_ID`. Every refusal prints one stderr line, `refused: REASON: detail`, and exits 1:
+
+- `missing`: there is no `rook-approved` run on the head
+- `wrong app`: `rook-approved` runs exist, but only from Apps outside the allowed set
+- `not success`: the newest allowed run concluded something else (a later failure overrides an earlier success)
+- `in progress`: an allowed run is queued or in progress
+- `head moved`: `--sha` is not exactly the current head (use it to pin what you reviewed or will install)
+- `API error`: no token, an HTTP error, a malformed or short page, or more than 100 pages. A token without **Checks: Read** gets `API error: 403: token lacks Checks read`. On `enkithoth/*` check runs are read with `GITHUB_TOKEN_CHECKS_READ` (a read-only token from Rook's GitHub App, lasts 1 h, renewed every 30 min) and there is no fallback: missing gives `API error: GITHUB_TOKEN_CHECKS_READ is not set ...`, a 401/403 gives `... was rejected`/`was refused` (#440). `blairg23/gemmerclan` follows the same rule with `GITHUB_TOKEN_CHECKS_READ_BLAIRG23` (#450). See AGENTS.md "Check runs on enkithoth"
+- `config error`: a bad `gate.approval_app_ids`
+
+It fails closed and never prints the token. The token comes from `GH_TOKEN`, then `GITHUB_TOKEN_<OWNER>`, the same as every other `pr` command. **`rook-approved` is trusted only from the Rook App (`rook-meowy-review`, App ID 5973496).** That set is built into rs, never read from a file. A repo's `.repo-scaffold.yml` can only **narrow** it with `gate.approval_app_ids`. Any id outside the built-in set (for example 15368, `github-actions`, which a PR's own workflow could use to post a `rook-approved` run) refuses with `config error`, because that file lives in the checkout being gated. Like `gate.required_checks`, the key is read only from a clone whose remote is exactly `OWNER/REPO`. An empty list, a non-numeric id or an empty result is an error, never a fallback. To revoke an earlier pass, Rook posts a newer `rook-approved` run with `conclusion: failure`, and the newest run wins:
+
+```yaml
+gate:
+  approval_app_ids:
+    - 5973496
+```
+
+**Rook audit gate (#446).** Right before the merge call, `pr merge` also runs `rook-check-audit.py --gate --pr OWNER/REPO#N` from `$RS_ROOK_AUDIT_SCRIPT` (absolute path into a pinned enkithoth/agents worktree; no default) with the merger's own Discord token variable named in `$RS_ROOK_AUDIT_DISCORD_VAR`. Anything but exit 0, or either variable unset, refuses the merge (exit 1, nothing sent). Setup and a stand-alone check: AGENTS.md, "Rook audit gate".
+
+`pr merge` runs the same check on the current head first and refuses (`merge refused: ...`, exit 1, nothing sent) unless it passes. It then sends `sha=<verified head>` in the merge request, so GitHub rejects the merge (409) if the head moves between the check and the merge.
 
 ---
 
@@ -368,9 +455,35 @@ store the token:
 - `clone` requires `--path` to be absent or an empty directory; `pull` is `--ff-only`, so a
   diverged branch fails loudly instead of creating a merge commit
 
-Prefer these over `auth configure` for clone/fetch: `auth configure` writes the PAT in
-plaintext to `.git/.git-credentials`, which syncs along with any checkout kept in Dropbox
-or another synced folder.
+---
+
+### `auth configure`
+
+Let plain `git fetch`, `git pull` and `git push` sign in to github.com without a prompt.
+
+```bash
+poetry run repo-scaffold auth configure [--path DIR]
+```
+
+It stores no token. It sets a credential helper, for github.com only, that asks the
+installed `rs` for the token each time git needs it:
+
+- the token comes from the checkout's `.env` (for a worktree or submodule also the `.env` of
+  the checkout it belongs to), or else from the environment
+- the `.env` of the folder `rs` runs in doesn't count: that can be another repo's token
+- `GITHUB_TOKEN_<OWNER>` is used when all github.com remotes of the checkout have that owner
+- an empty helper goes first, so no other helper (GCM, a global `store`) is offered the token
+- helpers for other hosts keep working
+- if `rs` is missing or there is no token, git stops with a reason instead of prompting
+
+It also cleans up what older versions stored in `.git` (#432): `.git-credentials*` files, the
+`store` helper line, github.com auth headers and tokens inside remote URLs. It names what it
+removed, never the contents. If it found a token, replace that token on GitHub: synced folders
+keep deleted files and old versions. It exits 1 when a token is left that it must not touch by
+itself, such as a file that also has entries for another host, or a token in the
+settings of another worktree or a submodule.
+
+The `.env` itself still holds the token in plain text.
 
 ---
 
@@ -435,7 +548,8 @@ Per-file output labels:
 - optionally adds issues to GitHub Projects (`--project-number` or `--project-title`)
 - with `--project-title`, creates the project if it does not exist
 - attempts to link the project to the repository
-- project operations require token/session access to GitHub Projects (`project` scope for classic PATs)
+- project operations require token access to GitHub Projects (`project` scope for classic PATs; Organization "Projects: Read and write" for fine-grained PATs, which cannot manage user-owned projects)
+- with any project option, a read-only permission preflight runs first (also under `--auth-check`) and fails with the missing permission before anything is created; for a fine-grained PAT without `--project-number`, write access cannot be verified read-only and is reported as unverified (details: AGENTS.md, "Projects v2 permission preflight")
 
 ## Bulk GitHub Backlog Upload
 
@@ -601,6 +715,20 @@ Validation/behavior:
 
 All GitHub access goes through `GH_TOKEN`/`GITHUB_TOKEN` and the REST/GraphQL APIs -- there is no `gh` CLI anywhere in repo-scaffold. The token must include permissions for the features you run.
 
+### Owner-specific tokens (several GitHub owners)
+
+A fine-grained PAT only covers one resource owner. When you work across several owners, give each one its own token, named after the owner: upper-case it and turn every character outside `A-Z0-9` into `_`.
+
+- `GH_TOKEN_<OWNER>` or `GITHUB_TOKEN_<OWNER>`, e.g. `GITHUB_TOKEN_ENKITHOTH` for `enkithoth/*` and `GITHUB_TOKEN_BLAIRG23` for `blairg23/*`.
+
+The `issue`, `pr`, `branch` and `label` commands pick the token from the owner in `--repo owner/name`, in this order:
+
+1. `GH_TOKEN` set by the caller in the real environment (for example `GH_TOKEN=... rs pr view ...`). A `GH_TOKEN` loaded from a `.env` file does **not** count here.
+2. The owner's token, `GH_TOKEN_<OWNER>`, then `GITHUB_TOKEN_<OWNER>`, from the environment.
+3. Everything else: `GH_TOKEN` from `.env`, the owner token from `.env`, then `GITHUB_TOKEN` / `github_token`.
+
+So an owner token in your shell beats a generic `GH_TOKEN` in `.env`. This is deliberate: the `.env` token is usually scoped to a different owner and would get a 401/403. If nothing resolves, rs names the variable to set (e.g. `GITHUB_TOKEN_ENKITHOTH`) and exits without calling GitHub. Token values are never printed.
+
 Classic PAT scopes:
 
 - `repo` (required): repo create/push, issue/milestone/label reads+writes, repository API updates
@@ -618,6 +746,21 @@ Fine-grained PAT guidance:
 - `Workflows`: Read and write (workflow file pushes)
 
 Note: if your org policy blocks some operations for fine-grained PATs (especially repo creation), use a classic PAT.
+
+### GitHub App tokens (`ghs_`) are read-only
+
+A GitHub App installation token (it starts with `ghs_`) is minted for a reviewer bot so it can read checks and reviews through rs. rs never writes with one. Two layers enforce this (`src/repo_scaffold/readonly_guard.py`):
+
+1. **Command allowlist.** If any token variable rs reads (`GH_TOKEN`, `GITHUB_TOKEN`, `github_token`, `GH_TOKEN_<OWNER>`, `GITHUB_TOKEN_<OWNER>`) holds a `ghs_` value, rs runs only these commands and refuses everything else with exit code 2 before any network call:
+   - `pr list`, `pr view`, `pr template`, `pr checks`, `pr annotations`, `pr review-threads`, `pr reviews`, `pr list-comments`, `pr check-sop`, `pr wait`, `pr verify-approval`
+   - `issue view`, `issue list`, `issue template`
+   - `label list`
+   - `project list`, `project view`, `project items`
+2. **HTTP layer.** With a `ghs_` token, only `GET`/`HEAD` REST calls and GraphQL documents that are plain queries go out. A GraphQL document is refused if its raw text contains the word `mutation` or `subscription` anywhere (also inside comments or in a second operation), so field names such as `viewerSubscription` still read but a hidden write cannot slip through.
+
+**`.env` files count too.** For any command that is not on the allowlist, rs also opens the `.env` in the current directory and the `.env` of every `--path` checkout the command targets (`auth configure --path`, `workspace configure-auth --path`, `repo pull --path`, ...). If one of them holds a `ghs_` token, the command is refused before anything is written, including local writes such as git credential setup. A token resolved later (for example from a target checkout's `.env` during `repo pull`/`repo clone`) is checked again at the moment it is resolved.
+
+Refusals name the variable and the file, never the token value. Use a PAT (classic or fine-grained) for every write.
 
 ## Custom markdown templates
 

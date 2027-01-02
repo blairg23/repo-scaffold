@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-from .auth_ops import configure_auth, github_username
+from .auth_ops import configure_auth
 
 # Relocated to auth_ops (see #316). Bound here so the deprecated workspace
 # CLI path keeps working until the group is removed.
@@ -134,35 +135,10 @@ def _copy_ignored_files(source: Path, dest: Path) -> list[str]:
 
 
 def _setup_bare_auth(bare: Path, token: str) -> None:
-    """Configure the bare repo to authenticate without Windows Credential Manager.
-
-    Writes a .git-credentials file (LF-only, inside the gitignored bare dir) and
-    configures the local credential.helper to use git-credential-store, bypassing
-    the system-level 'manager' (GCM) helper that hangs in non-interactive contexts.
-    """
-    username = github_username(token)
-    creds_file = bare / ".git-credentials"
-    # LF-only: git-credential-store rejects CRLF-terminated entries on Windows
-    creds_file.write_bytes(f"https://{username}:{token}@github.com\n".encode())
-    try:
-        creds_file.chmod(0o600)
-    except NotImplementedError:
-        pass  # Windows: chmod is a no-op; PAT is protected by NTFS ACLs on the bare dir
-
-    creds_posix = creds_file.as_posix()
-    # Empty string resets the credential helper list, overriding the system GCM
-    _run(["git", "config", "credential.helper", ""], cwd=bare, bare=True)
-    _run(
-        [
-            "git",
-            "config",
-            "--add",
-            "credential.helper",
-            f'store --file "{creds_posix}"',
-        ],
-        cwd=bare,
-        bare=True,
-    )
+    """Let the bare repo and its worktrees sign in through rs, storing no token."""
+    cp = configure_auth(token, path=bare, bare=True)
+    if cp.stderr.strip():
+        print(cp.stderr.strip(), file=sys.stderr)
 
 
 def workspace_create(
@@ -196,7 +172,7 @@ def workspace_create(
         if cp.returncode != 0:
             return _err(f"git clone failed: {cp.stderr.strip()}")
         # Rewrite remote URL to strip token from stored config (repos/ is gitignored,
-        # but clean URLs are still better practice), then configure credential-store
+        # but clean URLs are still better practice), then configure the rs helper
         # so future fetch/push works without Windows Credential Manager prompts.
         if not _clone_url_override:
             _run(
