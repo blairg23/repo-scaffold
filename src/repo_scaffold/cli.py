@@ -53,7 +53,6 @@ from .discover_ops import (
     discover_repos,
     parse_repo_selection,
     prompt_for_token,
-    upsert_env_var,
 )
 from .generator import (
     SUPPORTED_LICENSE,
@@ -2436,7 +2435,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="env_source",
         help=(
             "Path to a directory whose gitignored root-level files (e.g. .env, "
-            "secrets.json) should be copied into the new worktree. "
+            "secrets.json) should be copied into the new worktree, without GitHub tokens. "
             "Subdirectories are skipped. Missing path is a warning, not an error."
         ),
     )
@@ -3513,8 +3512,10 @@ def main(argv: list[str] | None = None) -> int:
             except RuntimeError as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
-            upsert_env_var("GH_TOKEN", token, Path.cwd() / ".env")
-            print("Token saved to .env")
+            print(
+                "Token used for this run only, not saved. To skip this step next "
+                "time, set GH_TOKEN in the environment."
+            )
         try:
             all_repos = discover_repos(token, org=getattr(ns, "org", None))
         except RuntimeError as exc:

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
+import pytest
 
+from repo_scaffold import cli, workspace_ops
 from repo_scaffold.workspace_ops import (
     _setup_bare_auth,
     _copy_ignored_files,
@@ -385,7 +388,7 @@ def test_copy_ignored_files_copies_exact_name_rules(tmp_path: Path):
     dest = tmp_path / "dest"
     dest.mkdir()
 
-    copied = _copy_ignored_files(source, dest)
+    copied, _ = _copy_ignored_files(source, dest)
 
     # Exact-name rules and glob-matched config files all copied
     assert {
@@ -503,3 +506,86 @@ def test_workspace_configure_auth_fails_for_non_repo(tmp_path: Path):
     cp = workspace_configure_auth("fake-token", path=not_a_repo)
     assert cp.returncode != 0
     assert "Not a git repository" in cp.stderr
+
+
+FAKE = "ghp_" + "A" * 36
+
+
+def _ignored_repo(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / ".gitignore").write_text("\n".join(files) + "\n")
+    for name, text in files.items():
+        (path / name).write_bytes(text.encode("latin-1"))
+    return path
+
+
+def test_copy_leaves_github_tokens_behind(tmp_path: Path) -> None:
+    src = _ignored_repo(
+        tmp_path / "src",
+        {
+            ".env": f"A=1\r\nGH_TOKEN={FAKE}\r\nexport GITHUB_TOKEN_ACME=x\r\n"
+            f"# old {FAKE}\r\nGITHUB_TOKENS_DIR=d\r\nB=\xe9\r\n",
+            ".env.local": "LOCAL=1\nGH_TOKEN=\n",
+            "secrets.json": f'{{"t": "{FAKE}"}}',
+            "config.yml": "db: localhost\n",
+        },
+    )
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    copied, held = workspace_ops._copy_ignored_files(src, dest)
+
+    assert set(copied) == {".env", ".env.local", "config.yml"}
+    assert set(held) == {".env (copied without it)", "secrets.json (not copied)"}
+    want = b"A=1\r\nGITHUB_TOKENS_DIR=d\r\nB=\xe9\r\n"
+    assert (dest / ".env").read_bytes() == want
+    assert (dest / ".env.local").read_text() == "LOCAL=1\nGH_TOKEN=\n"
+    assert not (dest / "secrets.json").exists()
+    assert FAKE.encode() in (src / ".env").read_bytes()  # the source is never changed
+
+
+def test_create_writes_the_token_to_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real first clone: github.com is pointed at a local repo through git's env."""
+    remote = _init_local_remote(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/o/r.git")
+    src = _ignored_repo(tmp_path / "src", {".env": f"A=1\nGH_TOKEN={FAKE}\n"})
+    commands: list[list[str]] = []
+    real = subprocess.run
+
+    def spy(args: list[str], **kw: Any) -> Any:
+        commands.append([str(a) for a in args])
+        return real(args, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    base = _make_workspace_base(tmp_path)
+    cp = workspace_ops.workspace_create(
+        "o/r", "feat/x", FAKE, workspace_base=base, env_source=src
+    )
+
+    assert cp.returncode == 0, cp.stderr
+    assert "GitHub token left behind: .env (copied without it)" in cp.stdout
+    assert FAKE not in cp.stdout + cp.stderr
+    assert any("clone" in c for c in commands)
+    assert not [c for c in commands if FAKE in " ".join(c)]
+    files = [f for f in base.rglob("*") if f.is_file()]
+    assert files
+    assert not [f for f in files if FAKE.encode() in f.read_bytes()]
+
+
+def test_discover_does_not_save_a_typed_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "token_from_repo", lambda _p: None)
+    monkeypatch.setattr(cli, "prompt_for_token", lambda _c: FAKE)
+    monkeypatch.setattr(cli, "discover_repos", lambda token, org=None: [])
+    cli.main(["repo", "discover"])
+    out = capsys.readouterr()
+    assert "not saved" in out.out
+    assert FAKE not in out.out + out.err
+    assert not [f for f in tmp_path.rglob("*") if f.is_file()]

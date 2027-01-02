@@ -8,7 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .auth_ops import configure_auth
+from . import clone_ops
+from .auth_ops import _has_token, configure_auth
 
 # Relocated to auth_ops (see #316). Bound here so the deprecated workspace
 # CLI path keeps working until the group is removed.
@@ -78,7 +79,40 @@ def _is_config_filename(name: str) -> bool:
     return any(kw in lower for kw in _CONFIG_KEYWORDS)
 
 
-def _copy_ignored_files(source: Path, dest: Path) -> list[str]:
+_TOKEN_LINE = re.compile(
+    r"\s*(?:export\s+)?(?:GH_TOKEN|GITHUB_TOKEN(?:_\w+)?)\s*=\s*[^\s#]", re.IGNORECASE
+)
+
+
+def _is_env_filename(name: str) -> bool:
+    lower = name.lower()
+    return lower == ".env" or lower.startswith(".env.") or lower.endswith(".env")
+
+
+def _copy_without_tokens(source: Path, dest: Path) -> str:
+    """Copy one file, never a GitHub token in it (#366).
+
+    An env file is copied without its token lines. Any other file with a token
+    in it isn't copied at all. Returns "copied", "trimmed" or "skipped".
+    """
+    # latin-1 maps every byte to one character, so the other lines stay as they are.
+    text = source.read_bytes().decode("latin-1")
+    lines = text.splitlines(keepends=True)
+    if not _is_env_filename(source.name):
+        if _has_token(text):
+            return "skipped"
+        kept = lines
+    else:
+        kept = [x for x in lines if not (_TOKEN_LINE.match(x) or _has_token(x))]
+    if kept == lines:
+        shutil.copy2(str(source), str(dest))
+        return "copied"
+    dest.write_bytes("".join(kept).encode("latin-1"))
+    shutil.copystat(str(source), str(dest))
+    return "trimmed"
+
+
+def _copy_ignored_files(source: Path, dest: Path) -> tuple[list[str], list[str]]:
     """Copy gitignored root-level config files from source into dest.
 
     A file is copied when it satisfies either condition:
@@ -89,14 +123,17 @@ def _copy_ignored_files(source: Path, dest: Path) -> list[str]:
     .env.* or *.env still pull in matching config files. Subdirectories are
     always skipped (reinstall node_modules, don't bulk-copy them).
 
-    Returns a list of copied filenames (empty if source has no git or no matches).
+    GitHub tokens stay behind, see _copy_without_tokens.
+
+    Returns the copied filenames (empty if source has no git or no matches) and
+    a note for each file that had a token.
     """
     ls_cp = _run(
         ["git", "ls-files", "--others", "--ignored", "--exclude-standard"],
         cwd=source,
     )
     if ls_cp.returncode != 0:
-        return []
+        return [], []
 
     candidates = [
         name.strip()
@@ -107,7 +144,7 @@ def _copy_ignored_files(source: Path, dest: Path) -> list[str]:
         and (source / name.strip()).is_file()
     ]
     if not candidates:
-        return []
+        return [], []
 
     # Use check-ignore -v to get the matching rule for each candidate
     check_cp = _run(
@@ -125,13 +162,19 @@ def _copy_ignored_files(source: Path, dest: Path) -> list[str]:
         rule_by_file[parts[1].strip()] = pattern_token
 
     copied: list[str] = []
+    held: list[str] = []
     for name in candidates:
         pattern = rule_by_file.get(name, "")
         is_exact_rule = pattern and not any(c in pattern for c in ("*", "?", "["))
         if is_exact_rule or _is_config_filename(name):
-            shutil.copy2(str(source / name), str(dest / name))
+            how = _copy_without_tokens(source / name, dest / name)
+            if how == "skipped":
+                held.append(f"{name} (not copied)")
+                continue
             copied.append(name)
-    return copied
+            if how == "trimmed":
+                held.append(f"{name} (copied without it)")
+    return copied, held
 
 
 def _setup_bare_auth(bare: Path, token: str) -> None:
@@ -153,7 +196,8 @@ def workspace_create(
     """Clone repo as a bare clone (once) then add a worktree for branch.
 
     env_source: if provided, copy all gitignored root-level files from that
-    directory into the new worktree (covers .env, .env.local, secrets.json, etc.).
+    directory into the new worktree (covers .env, .env.local, secrets.json, etc.),
+    without any GitHub token in them.
     Missing or non-git source directories are skipped with a warning, not an error.
     """
     workspace = _workspace_root(workspace_base)
@@ -165,27 +209,19 @@ def workspace_create(
 
     if not bare.exists():
         bare.parent.mkdir(parents=True, exist_ok=True)
-        clone_url = (
-            _clone_url_override or f"https://x-token:{token}@github.com/{repo}.git"
-        )
-        cp = _run(["git", "clone", "--bare", clone_url, str(bare)])
-        if cp.returncode != 0:
-            return _err(f"git clone failed: {cp.stderr.strip()}")
-        # Rewrite remote URL to strip token from stored config (repos/ is gitignored,
-        # but clean URLs are still better practice), then configure the rs helper
-        # so future fetch/push works without Windows Credential Manager prompts.
-        if not _clone_url_override:
-            _run(
-                [
-                    "git",
-                    "remote",
-                    "set-url",
-                    "origin",
-                    f"https://github.com/{repo}.git",
-                ],
-                cwd=bare,
-                bare=True,
+        # The token goes to git through the environment: a URL with a token in it
+        # would sit in .bare/config until it was rewritten (#366).
+        if _clone_url_override:
+            cp = _run(["git", "clone", "--bare", _clone_url_override, str(bare)])
+        else:
+            cp = clone_ops._git(
+                ["clone", "--bare", "--", clone_ops.clone_url(repo), str(bare)],
+                token=token,
             )
+        if cp.returncode != 0:
+            return _err(f"git clone failed: {clone_ops._scrub(cp.stderr, token)}")
+        # Let later fetch and push sign in through the rs helper, without prompts.
+        if not _clone_url_override:
             _setup_bare_auth(bare, token)
         _run(["git", "symbolic-ref", "HEAD", f"refs/heads/{base}"], cwd=bare, bare=True)
     else:
@@ -246,11 +282,16 @@ def workspace_create(
         if not env_source.is_dir():
             notes.append(f"Warning: --env-source {env_source} not found, skipping.")
         else:
-            copied = _copy_ignored_files(env_source, worktree)
+            copied, held = _copy_ignored_files(env_source, worktree)
             if copied:
                 notes.append(f"Copied ignored files: {', '.join(copied)}")
             else:
-                notes.append("No gitignored root files found in env-source.")
+                notes.append("No gitignored root files were copied from env-source.")
+            if held:
+                notes.append(
+                    f"GitHub token left behind: {', '.join(held)}. Set GH_TOKEN or "
+                    "GITHUB_TOKEN_<OWNER> in the environment instead."
+                )
 
     return _ok("\n".join(notes))
 
