@@ -332,19 +332,20 @@ def _token_for_auth_path(auth_path: Path | None) -> str:
     token_from_repo seeds itself from os.environ and applies a repo's .env only
     via setdefault, so an ambient GH_TOKEN (which is already present for the
     checkout we are running from) wins over the .env of whatever --path points
-    at. That would quietly write repo A's PAT into repo B's credential store.
-    Read the target's .env directly first, and fall back to ambient resolution
-    only when it has none.
+    at. That would quietly use repo A's PAT for repo B. Read the target's .env
+    directly first (for a worktree or submodule also the .env of the checkout it
+    belongs to), and fall back to ambient resolution only when there is none.
     """
+    from .auth_ops import env_dirs
     from .github_api import _load_env_file, resolve_token
-
     from .readonly_guard import check_resolved
 
     if auth_path is not None:
-        own = resolve_token(_load_env_file(auth_path / ".env"))
-        if own:
-            check_resolved(own)
-            return own
+        for env_dir in env_dirs(auth_path) if auth_path.is_dir() else [auth_path]:
+            own = resolve_token(_load_env_file(env_dir / ".env"))
+            if own:
+                check_resolved(own)
+                return own
     return token_from_repo(auth_path or Path.cwd()) or ""
 
 
@@ -376,11 +377,22 @@ def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
     if _refuse_resolved_app_token(token, "rs auth configure"):
         return 2
     cp = configure_auth(token, path=auth_path)
-    if cp.returncode != 0:
+    if cp.stdout.strip():
+        print(cp.stdout.strip())
+    if cp.stderr.strip():
         print(cp.stderr.strip(), file=sys.stderr)
-        return 1
-    print(cp.stdout.strip())
-    return 0
+    return 1 if cp.returncode != 0 else 0
+
+
+def _dispatch_git_credential(ns: argparse.Namespace) -> int:
+    """`auth git-credential`: git calls this. Runs before any .env is seeded, so
+    nothing in a checkout's .env except the token can reach this process."""
+    from .auth_ops import git_credential
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(newline="\n")  # git wants LF on Windows too
+    path = Path(ns.auth_path).resolve() if ns.auth_path else Path.cwd()
+    return git_credential(ns.operation, path, sys.stdin, sys.stdout)
 
 
 def _dispatch_repo_sync(ns: argparse.Namespace) -> int:
@@ -2369,14 +2381,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auth_sub = auth_cmd.add_subparsers(
         dest="auth_command",
-        metavar="{configure}",
+        metavar="{configure,git-credential}",
         required=True,
     )
     auth_configure = auth_sub.add_parser(
         "configure",
         help=(
-            "Configure git credential-store from .env GH_TOKEN, "
-            "bypassing Windows Credential Manager (GCM)"
+            "Let git sign in to github.com with the .env GH_TOKEN through rs, "
+            "without storing it, bypassing Windows Credential Manager (GCM)"
         ),
     )
     auth_configure.add_argument(
@@ -2385,6 +2397,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="auth_path",
         help="Path to a git working tree (default: current directory)",
     )
+
+    auth_git_credential = auth_sub.add_parser(
+        "git-credential",
+        help="Called by git itself after `auth configure`: hands over the token",
+    )
+    auth_git_credential.add_argument("--path", default=None, dest="auth_path")
+    auth_git_credential.add_argument("operation", help="get, store or erase")
 
     workspace_cmd = subparsers.add_parser(
         "workspace", help="Manage per-branch git worktrees under repos/"
@@ -2429,8 +2448,8 @@ def build_parser() -> argparse.ArgumentParser:
     ws_configure_auth = workspace_sub.add_parser(
         "configure-auth",
         help=(
-            "Configure git credential-store from .env GH_TOKEN, "
-            "bypassing Windows Credential Manager (GCM)"
+            "Let git sign in to github.com with the .env GH_TOKEN through rs, "
+            "without storing it, bypassing Windows Credential Manager (GCM)"
         ),
     )
     ws_configure_auth.add_argument(
@@ -2644,6 +2663,9 @@ def _print_unverified(summary: SettingsCheckSummary) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _make_stdio_unicode_safe()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if list(raw_argv[:2]) == ["auth", "git-credential"]:
+        return _dispatch_git_credential(build_parser().parse_args(raw_argv))
     _seed_env_from_dotenv(Path.cwd() / ".env")
     parser = build_parser()
     ns = parser.parse_args(_normalize_argv(argv))
