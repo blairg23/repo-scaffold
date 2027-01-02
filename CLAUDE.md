@@ -242,6 +242,21 @@ poetry run repo-scaffold auth configure [--path PATH]
 poetry run repo-scaffold repo clone --repo OWNER/REPO --path DIR [--branch BRANCH]
 poetry run repo-scaffold repo pull --path DIR
 
+# Check local git configs for credentials persisted to disk. A token embedded in a
+# remote URL never reaches GitHub (.git/config is not tracked) but sits in plaintext,
+# survives in synced or backed-up copies, and is printed verbatim by `git remote -v`.
+# Also looks at linked worktrees, submodules, included config files and token files the
+# old `auth configure` left behind. Secrets are never printed.
+# Reports by default; --fix strips credentials from remote URLs and removes on-disk
+# authorization headers, then scans again: whatever is left is FAILED, exit 1. It changes
+# each entry in the file it came from, which can be an included file outside the repo.
+# Afterwards git may need `auth configure` to sign in. With --all, repos with no local
+# checkout are skipped, not failed.
+# Limits: a nested repo with its own .git folder isn't scanned (repos/*/*/.bare is). A
+# token with no known format is only found in the sign-in part of a URL or in an
+# authorization header, so not in another header (PRIVATE-TOKEN:) or inside an alias.
+poetry run repo-scaffold check credentials --repo OWNER/REPO [--repos a,b | --all] [--fix]
+
 # Archive a repo (read-only; reversible via the GitHub UI). Prompts for confirmation
 # unless --yes is passed; refuses in a non-interactive shell without --yes.
 poetry run repo-scaffold repo archive --repo OWNER/REPO [--yes]

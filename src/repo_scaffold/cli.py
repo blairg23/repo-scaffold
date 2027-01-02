@@ -23,6 +23,10 @@ from .backlog_ops import (
     resolve_authenticated_login,
     resolve_project_target_for_auth_check,
 )
+from .credentials_ops import (
+    CredentialsCheckSummary,
+    check_repository_credentials,
+)
 from .create_ops import GATE_PROFILES as GATE_PROFILE_NAMES
 from .create_ops import GATE_STATUS_CONTEXTS
 from .create_ops import (
@@ -1245,7 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_sub = check.add_subparsers(
         dest="check_command",
-        metavar="{rules,templates,settings,configs,gate}",
+        metavar="{rules,templates,settings,configs,credentials,gate}",
         required=True,
     )
     check_rules = check_sub.add_parser(
@@ -1360,6 +1364,31 @@ def build_parser() -> argparse.ArgumentParser:
             "Comma-separated language list to check config files for -- required "
             "when the target's language stack can't be read from a local checkout "
             "(default: read from .repo-scaffold.yml, falling back to file detection)"
+        ),
+    )
+
+    check_credentials_cmd = check_sub.add_parser(
+        "credentials",
+        help="Check local git configs for credentials persisted to disk",
+    )
+    check_credentials_cmd.add_argument("--repo", help="Target GitHub repo (owner/repo)")
+    check_credentials_cmd.add_argument(
+        "--repos", help="Comma-separated registered repos (owner/repo,owner/repo)"
+    )
+    check_credentials_cmd.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_repos",
+        help="Target every repo in the local registry",
+    )
+    check_credentials_cmd.add_argument(
+        "--fix",
+        action="store_true",
+        help=(
+            "Rewrite offending entries: strip credentials from remote URLs and "
+            "remove on-disk authorization headers (default: report only). Each "
+            "entry is changed in the file it came from, which can be an included "
+            "config file outside the repo"
         ),
     )
 
@@ -3447,6 +3476,45 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{status}  {target_repo}")
             total_drifted += len(configs_summary.drifted_files)
         return 1 if (total_drifted > 0 or errors) else 0
+
+    if ns.mode == "check" and ns.check_command == "credentials":
+        targets, targets_error = _resolve_repo_targets(ns)
+        if targets_error:
+            print(targets_error, file=sys.stderr)
+            return 2
+        failed = False
+        for target_repo, repo_dir in targets:
+            creds: CredentialsCheckSummary = check_repository_credentials(
+                repo_dir=repo_dir,
+                repo=target_repo,
+                fix=ns.fix,
+                out=print,
+            )
+            if creds.skipped:
+                print(f"SKIP  {target_repo} ({creds.skipped})")
+                # Fine under --all; a repo asked for by name was not checked.
+                failed = failed or not ns.all_repos
+                continue
+            for message in creds.errors:
+                print(f"ERROR {target_repo}: {message}", file=sys.stderr)
+            if creds.clean:
+                print(f"PASS  {target_repo}")
+                continue
+            for finding in creds.findings:
+                print(f"  {finding.key} = {finding.detail}")
+                print(f"    in {finding.config_path}")
+                if finding.manual:
+                    print(f"    fix this one by hand: {finding.manual}")
+            if creds.fixed:
+                print(f"FIXED {target_repo} ({len(creds.fixed)} found before)")
+            for finding in creds.remaining:
+                print(f"FAILED {target_repo}: {finding.key} is still there")
+                print(f"    in {finding.config_path}")
+            if creds.findings and not ns.fix:
+                print(f"FOUND {target_repo} ({len(creds.findings)})")
+            if creds.errors or creds.remaining or not ns.fix:
+                failed = True
+        return 1 if failed else 0
 
     if ns.mode == "repo" and ns.repo_command == "register":
         entry: RegistryEntry = register_repo(ns.repo, ns.path, ns.notes)
