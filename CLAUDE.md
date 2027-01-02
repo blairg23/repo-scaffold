@@ -457,6 +457,9 @@ docker exec CONTAINER_NAME bash -c "cd /{repo-name} && git add -A && git commit 
 poetry run repo-scaffold docker spin-down --repo OWNER/REPO --branch BRANCH
 ```
 
+Git in the container signs in to github.com with `GH_TOKEN` from the environment. The token is
+not in any file or remote URL, so a bare `git push` works and `git remote -v` shows nothing secret.
+
 All editing, testing, committing, and pushing happens inside the container.
 Do not use `workspace` commands -- they are obsolete.
 

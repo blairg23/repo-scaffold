@@ -238,6 +238,7 @@ docker cp local_file.py CONTAINER_NAME:/{repo-name}/path/to/file.py
 docker cp CONTAINER_NAME:/{repo-name}/path/to/file.py local_file.py
 
 # Commit and push from inside the container -- it has its own GH_TOKEN
+# (git reads it from the environment; it is not in any file or remote URL)
 docker exec CONTAINER_NAME bash -c "cd /{repo-name} && git add -A && git commit -m '...' && git push origin BRANCH"
 
 # Tear down when done

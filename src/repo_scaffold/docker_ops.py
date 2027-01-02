@@ -212,15 +212,21 @@ def _err(msg: str, code: int = 1) -> subprocess.CompletedProcess[str]:
 # Startup script baked into containers
 # ---------------------------------------------------------------------------
 
+# GH_TOKEN is in the container's environment anyway, so git reads it from there each
+# time it signs in to github.com. Never put it in a URL: git would keep that in
+# .git/config and show it in `git remote -v` and the process list (#319).
 _STARTUP_SCRIPT = """\
 #!/bin/bash
 set -e
 REPO_DIR="/$(echo "$REPO" | cut -d'/' -f2)"
+git config --global --replace-all credential.https://github.com.helper ""
+git config --global --add credential.https://github.com.helper \
+    '!f() { test "$1" = get && test -n "$GH_TOKEN" || exit 0; printf "username=x-access-token\\npassword=%s\\n" "$GH_TOKEN"; }; f'
 echo "Cloning $REPO branch $BRANCH ..."
 git clone --depth=1 --branch "$BRANCH" \
-    "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$REPO_DIR" 2>/dev/null \
+    "https://github.com/${REPO}.git" "$REPO_DIR" 2>/dev/null \
     || git clone --depth=1 \
-        "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$REPO_DIR"
+        "https://github.com/${REPO}.git" "$REPO_DIR"
 cd "$REPO_DIR"
 git checkout "$BRANCH" 2>/dev/null || git checkout -b "$BRANCH" "origin/$BRANCH"
 if [ -f .repo-scaffold/setup.sh ]; then

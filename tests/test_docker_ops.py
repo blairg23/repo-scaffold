@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +24,8 @@ from repo_scaffold.docker_ops import (
     docker_spin_down,
     docker_spin_up,
 )
+
+FAKE_TOKEN = "ghp_" + "A" * 36
 
 # ---------------------------------------------------------------------------
 # Naming helpers
@@ -815,3 +819,92 @@ def test_client_raises_with_auto_start_context_when_recovery_fails() -> None:
     ):
         with pytest.raises(RuntimeError, match="Auto-start was attempted"):
             _client()
+
+
+# --- The container's git sign-in (#319) ---
+
+
+def _run_startup(tmp_path: Path, extra: str = "") -> tuple[Path, str]:
+    """Run the clone part of the real startup script, with github.com pointed at a
+    local repo, and return the home folder and what the script printed."""
+    home, upstream = tmp_path / "home", tmp_path / "up" / "o" / "r.git"
+    home.mkdir()
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    for args in (
+        ["init", "-q", "-b", "feat", str(upstream)],
+        ["-C", str(upstream), *ident, "commit", "-q", "--allow-empty", "-m", "x"],
+    ):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+    script = _STARTUP_SCRIPT.replace('REPO_DIR="/', f'REPO_DIR="{tmp_path}/c/')
+    script = script.replace("exec sleep infinity", extra)
+    cp = subprocess.run(
+        ["bash", "-xc", script],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "GH_TOKEN": FAKE_TOKEN,
+            "REPO": "o/r",
+            "BRANCH": "feat",
+            "CONTAINER_NAME": "r-feat",
+            # Also the old form of the URL, so that these tests would catch it.
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": f"url.file://{tmp_path}/up/.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/",
+            "GIT_CONFIG_KEY_1": f"url.file://{tmp_path}/up/.insteadOf",
+            "GIT_CONFIG_VALUE_1": f"https://x-access-token:{FAKE_TOKEN}@github.com/",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert cp.returncode == 0, cp.stderr
+    return home, cp.stdout + cp.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the script runs in Linux")
+def test_startup_leaves_the_token_in_no_file_and_no_command(tmp_path: Path) -> None:
+    _, log = _run_startup(tmp_path)  # bash -x prints every command as it is run
+
+    assert FAKE_TOKEN not in log
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert not [p for p in files if FAKE_TOKEN.encode() in p.read_bytes()]
+    url = subprocess.run(
+        ["git", "config", "--file", f"{tmp_path}/c/r/.git/config", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+    )
+    assert url.stdout.strip() == "https://github.com/o/r.git"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the script runs in Linux")
+@pytest.mark.parametrize(
+    "host, token, want",
+    [
+        ("github.com", FAKE_TOKEN, FAKE_TOKEN),
+        ("github.com", "a-new-token", "a-new-token"),
+        ("github.com", "", None),
+        ("gist.github.com", FAKE_TOKEN, None),
+        ("example.com", FAKE_TOKEN, None),
+    ],
+)
+def test_git_in_the_container_signs_in_to_github_only(
+    tmp_path: Path, host: str, token: str, want: str | None
+) -> None:
+    home, _ = _run_startup(tmp_path)
+
+    cp = subprocess.run(
+        ["git", "credential", "fill"],
+        input=f"protocol=https\nhost={host}\n\n",
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GH_TOKEN": token,
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    found = [x[9:] for x in cp.stdout.splitlines() if x.startswith("password=")]
+    assert found == ([want] if want else [])
