@@ -586,10 +586,14 @@ poetry run repo-scaffold check configs --repo OWNER/REPO [--repos a,b | --all] [
 # never-commits-to-default-branch, ticket-less automated-PR behavior as sync templates.
 poetry run repo-scaffold sync configs --repo OWNER/REPO [--repos a,b | --all] [--yes] [--languages LANGS]
 
-# Configure git credential-store from .env GH_TOKEN so authenticated git operations
-# resolve without a Windows Credential Manager prompt (which hangs headless/agent
-# runs). Run once per checkout. This is the supported alternative to embedding a
-# token in a remote URL -- see `check credentials`.
+# Let git sign in to github.com without a Windows Credential Manager prompt (which
+# hangs headless/agent runs). Run once per checkout. Stores no token: git asks the
+# installed `rs` for it each time, from the checkout's .env (for a worktree or
+# submodule also the .env of the checkout it belongs to) or the environment. Also
+# deletes old .git-credentials* files, store helper lines, auth headers and tokens in
+# remote URLs, and names them. Exits 1 if a token is left that it must not touch.
+# This is the supported alternative to embedding a token in a remote URL -- see
+# `check credentials`.
 poetry run repo-scaffold auth configure [--path PATH]
 
 # Clone or fast-forward a checkout without any credential prompt (no GCM popup) and

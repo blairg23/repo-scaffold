@@ -2,9 +2,8 @@
 
 A plain `git clone` or `git pull` on Windows goes through the system-level Git
 Credential Manager, which opens a GUI login prompt and hangs any headless or
-agent run. `auth configure` avoids that by writing the PAT to
-`.git/.git-credentials`, but that is plaintext on disk, and most checkouts live
-inside a synced folder (Dropbox), so the token syncs too.
+agent run. `auth configure` avoids that for plain git in an existing checkout. A
+clone has no checkout to configure yet.
 
 These helpers never write a credential anywhere. Each git call gets:
 

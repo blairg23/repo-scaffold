@@ -3947,6 +3947,8 @@ def test_workspace_configure_auth_cli_defaults_to_cwd_on_error(
 def test_workspace_configure_auth_cli_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("repo_scaffold.github_api.DOTENV_SEEDED_KEYS", set())
+    monkeypatch.setenv("GH_TOKEN", "ghp_from_the_caller")
     monkeypatch.setattr(
         "repo_scaffold.auth_ops.configure_auth",
         lambda token, path=None: SimpleNamespace(
