@@ -485,6 +485,13 @@ settings of another worktree or a submodule.
 
 The `.env` itself still holds the token in plain text.
 
+`rs` doesn't write a GitHub token to a file by itself (#366). `repo discover` uses a token you
+type for that run only. `workspace create --env-source DIR` copies `.env` files without their
+GitHub token lines, and doesn't copy any other file that has a GitHub token in it. Set `GH_TOKEN`
+or `GITHUB_TOKEN_<OWNER>` in the environment instead.
+The limit: a token without a known prefix (`ghp_` and the like) is only caught in `.env` files,
+as the value of `GH_TOKEN` or `GITHUB_TOKEN`, with or without an owner behind it.
+
 ---
 
 ### `delete`
