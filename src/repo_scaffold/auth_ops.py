@@ -123,13 +123,15 @@ def _has_token(text: str) -> bool:
     """A GitHub token in the text, also when it sits in a base64 `basic` header."""
     if _TOKEN_RE.search(text):
         return True
-    m = re.search(r"basic\s+([A-Za-z0-9+/=]+)", text, re.IGNORECASE)
-    if not m:
-        return False
-    try:
-        return bool(_TOKEN_RE.search(base64.b64decode(m[1]).decode("latin-1")))
-    except (binascii.Error, ValueError):
-        return False
+    # Every "basic", not only the first: that can be a comment. The lookahead leaves
+    # the next word unread, so that "basic basic <value>" is found too.
+    for m in re.finditer(r"basic\s+(?=([A-Za-z0-9+/=]+))", text, re.IGNORECASE):
+        try:
+            if _TOKEN_RE.search(base64.b64decode(m[1]).decode("latin-1")):
+                return True
+        except (binascii.Error, ValueError):
+            continue
+    return False
 
 
 def _strip_url(url: str) -> str | None:

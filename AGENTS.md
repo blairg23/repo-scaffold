@@ -34,6 +34,8 @@ cp .env.example .env
 - `workspace create --env-source DIR` copies `.env` files without their GitHub token
   lines, and doesn't copy any other file that has a GitHub token in it. Set `GH_TOKEN` or
   `GITHUB_TOKEN_<OWNER>` in the environment for work in the new worktree.
+  The limit: a token without a known prefix (`ghp_` and the like) is only caught in `.env`
+  files, as the value of `GH_TOKEN` or `GITHUB_TOKEN`, with or without an owner behind it.
 
 ### Owner-specific tokens (several GitHub owners)
 

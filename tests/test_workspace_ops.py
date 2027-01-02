@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -544,6 +545,53 @@ def test_copy_leaves_github_tokens_behind(tmp_path: Path) -> None:
     assert (dest / ".env.local").read_text() == "LOCAL=1\nGH_TOKEN=\n"
     assert not (dest / "secrets.json").exists()
     assert FAKE.encode() in (src / ".env").read_bytes()  # the source is never changed
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize(
+    "name, text",
+    [
+        (".env", f"A=1\r\nX={FAKE}\r\n"),
+        (".env", "GH_TOKEN=noprefix\r\nA=1\r\n"),
+        ("secrets.json", f'{{"t": "{FAKE}"}}'),
+    ],
+)
+def test_utf16_file_with_a_token_is_not_copied(
+    tmp_path: Path, encoding: str, name: str, text: str
+) -> None:
+    """Windows PowerShell 5 writes UTF-16 with `>`."""
+    source, dest = tmp_path / name, tmp_path / "dest"
+    source.write_bytes(text.encode(encoding))
+
+    assert workspace_ops._copy_without_tokens(source, dest) == "skipped"
+    assert not dest.exists()
+
+
+def test_utf16_file_without_a_token_is_copied(tmp_path: Path) -> None:
+    source, dest = tmp_path / ".env", tmp_path / "dest"
+    source.write_bytes("A=1\r\nGH_TOKEN=\r\n".encode("utf-16"))
+
+    assert workspace_ops._copy_without_tokens(source, dest) == "copied"
+    assert dest.read_bytes() == source.read_bytes()
+
+
+def test_token_line_after_a_byte_order_mark_is_left_out(tmp_path: Path) -> None:
+    source, dest = tmp_path / ".env", tmp_path / "dest"
+    source.write_bytes(b"\xef\xbb\xbfGH_TOKEN=noprefix\nA=1\n")
+
+    assert workspace_ops._copy_without_tokens(source, dest) == "trimmed"
+    assert dest.read_bytes() == b"A=1\n"
+
+
+@pytest.mark.parametrize("before", ["# basic auth settings\n", "basic ", "basic abc\n"])
+def test_auth_header_after_an_earlier_basic_is_found(
+    tmp_path: Path, before: str
+) -> None:
+    header = base64.b64encode(f"x-access-token:{FAKE}".encode()).decode()
+    source, dest = tmp_path / "config.ini", tmp_path / "dest"
+    source.write_text(f"{before}AUTHORIZATION: basic {header}\n")
+
+    assert workspace_ops._copy_without_tokens(source, dest) == "skipped"
 
 
 def test_create_writes_the_token_to_no_file(

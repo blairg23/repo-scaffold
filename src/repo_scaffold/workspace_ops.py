@@ -79,8 +79,10 @@ def _is_config_filename(name: str) -> bool:
     return any(kw in lower for kw in _CONFIG_KEYWORDS)
 
 
+# A byte order mark (UTF-8 or UTF-16, read as latin-1) can come before the first line.
 _TOKEN_LINE = re.compile(
-    r"\s*(?:export\s+)?(?:GH|GITHUB)_TOKEN(?:_\w+)?\s*=\s*[^\s#]", re.IGNORECASE
+    r"(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff)?\s*(?:export\s+)?(?:GH|GITHUB)_TOKEN(?:_\w+)?\s*=\s*[^\s#]",
+    re.IGNORECASE,
 )
 
 
@@ -93,12 +95,24 @@ def _copy_without_tokens(source: Path, dest: Path) -> str:
     """Copy one file, never a GitHub token in it (#366).
 
     An env file is copied without its token lines. Any other file with a token
-    in it isn't copied at all. Returns "copied", "trimmed" or "skipped".
+    in it isn't copied at all, and neither is a UTF-16 env file with one. Returns
+    "copied", "trimmed" or "skipped".
+
+    A token without a known prefix is only found in an env file, as the value of
+    GH_TOKEN or GITHUB_TOKEN, with or without an owner behind it.
     """
     # latin-1 maps every byte to one character, so the other lines stay as they are.
     text = source.read_bytes().decode("latin-1")
     lines = text.splitlines(keepends=True)
-    if not _is_env_filename(source.name):
+    is_env = _is_env_filename(source.name)
+    if "\0" in text:
+        # UTF-16, which Windows PowerShell 5 writes: a zero byte next to each letter.
+        plain = text.replace("\0", "")
+        if _has_token(plain) or (
+            is_env and any(map(_TOKEN_LINE.match, plain.splitlines()))
+        ):
+            return "skipped"
+    if not is_env:
         if _has_token(text):
             return "skipped"
         kept = lines

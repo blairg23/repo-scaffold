@@ -362,6 +362,8 @@ Token lives in `.env` as `GH_TOKEN`. Commands pick it up automatically via `_see
 - `workspace create --env-source DIR` copies `.env` files without their GitHub token
   lines, and doesn't copy any other file that has a GitHub token in it. Set `GH_TOKEN` or
   `GITHUB_TOKEN_<OWNER>` in the environment for work in the new worktree.
+  The limit: a token without a known prefix (`ghp_` and the like) is only caught in `.env`
+  files, as the value of `GH_TOKEN` or `GITHUB_TOKEN`, with or without an owner behind it.
 
 Owner-specific tokens (`GH_TOKEN_<OWNER>` / `GITHUB_TOKEN_<OWNER>`) and their precedence over a `.env` `GH_TOKEN` for `issue`/`pr`/`branch`/`label`: see AGENTS.md "Owner-specific tokens".
 
