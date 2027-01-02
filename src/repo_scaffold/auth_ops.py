@@ -29,10 +29,11 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple, TextIO
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 HOST = "github.com"
 HELPER_KEY = f"credential.https://{HOST}.helper"
@@ -52,6 +53,7 @@ HELPER = (
 )
 
 _TOKEN_RE = re.compile(r"gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}")
+_CONFIG_FILES = ("config", "config.worktree")
 _REMOTE_URL_KEY = re.compile(r"^(remote\..+\.(url|pushurl)|submodule\..+\.url)$", re.S)
 _OLD_STORE = re.compile(r"^store\s+--file[\s=].*\.git-credentials[\"']?\s*$", re.S)
 # Variables that point git at some other repo or config than the one we were given.
@@ -195,23 +197,34 @@ def _set_all(cwd: Path, bare: bool, scope: str, key: str, values: list[str]) -> 
         )
 
 
-def _helpers_for_github(entries: list[_Entry]) -> list[str]:
-    """The helpers git would call for https://github.com, after empty-value resets."""
-    chain: list[str] = []
+def _may_match_github(pattern: str) -> bool:
+    """Could git use `credential.<pattern>.*` for https://github.com?
+
+    Git also takes a pattern without the scheme (`github.com`) or without the host
+    (`https://`). A path or username in it is ignored here: saying yes too often only
+    means that someone has to look at the setting.
+    """
+    scheme, sep, rest = pattern.rpartition("://")
+    if sep and scheme and scheme.lower() != "https":
+        return False
+    host = re.split(r"[/?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+    host = unquote(host).lower().removesuffix(":443")
+    return not host or fnmatchcase(HOST, host)
+
+
+def _only_ours_for_github(entries: list[_Entry]) -> bool:
+    """Is our helper the only one git would call for https://github.com?
+
+    True when the last two settings that could count are our reset and our helper: the
+    empty value drops every helper before it. Anything later, also an empty value that
+    would drop ours, makes this False.
+    """
+    last = []
     for _, key, value in entries:
         pattern = _subsection(key, "credential", "helper")
-        if pattern is None:
-            continue
-        if pattern:
-            parts = _split(pattern)
-            if (
-                parts is None
-                or parts.scheme != "https"
-                or not fnmatchcase(HOST, parts.hostname or "")
-            ):
-                continue
-        chain = [] if value == "" else [*chain, value]
-    return chain
+        if pattern is not None and _may_match_github(pattern):
+            last.append((key, value))
+    return last[-2:] == [(HELPER_KEY, ""), (HELPER_KEY, HELPER)]
 
 
 def _plan_config(
@@ -268,12 +281,55 @@ def _credential_files(folder: Path) -> list[Path]:
     return sorted(folder.glob(".git-credentials*"))
 
 
-def _submodule_credential_files(common: Path) -> list[Path]:
+def _linked_git_dirs(common: Path) -> list[Path]:
+    linked = common / "worktrees"
+    if not linked.is_dir() or linked.is_symlink():
+        return []
+    return sorted(d for d in linked.iterdir() if d.is_dir() and not d.is_symlink())
+
+
+def _submodule_git_dirs(common: Path) -> list[Path]:
+    """Every folder under `modules/` that can hold a submodule's git dir. Submodules of
+    a linked worktree sit in that worktree's own git dir."""
     found: list[Path] = []
-    for root, dirs, _ in os.walk(common / "modules"):
-        dirs[:] = [d for d in dirs if d not in {"objects", "refs", "logs", "hooks"}]
-        found.extend(_credential_files(Path(root)))
+    for base in [common, *_linked_git_dirs(common)]:
+        for root, dirs, _ in os.walk(base / "modules"):
+            dirs[:] = [d for d in dirs if d not in {"objects", "refs", "logs", "hooks"}]
+            found.append(Path(root))
     return found
+
+
+def _tokens_in_other_configs(common: Path) -> list[str]:
+    """Notes on config files that git doesn't read for this checkout, but that belong
+    to the same repo and hold a token: other worktrees and submodules."""
+    own = [(d, "worktree") for d in [common, *_linked_git_dirs(common)]]
+    subs = [(d, "submodule") for d in _submodule_git_dirs(common)]
+    notes: list[str] = []
+    for folder, what in own + subs:
+        names = ("config.worktree",) if what == "worktree" else _CONFIG_FILES
+        for path in (folder / name for name in names):
+            if not os.path.lexists(path):
+                continue
+            cp = _git(
+                ["config", "--file", str(path), "--includes", "--null", "--list"],
+                folder,
+                bare=True,
+            )
+            if cp.returncode != 0:
+                notes.append(f"{path}: it could not be read. Check it yourself.")
+                continue
+            entries = []
+            for item in filter(None, cp.stdout.split("\0")):
+                key, _, value = item.partition("\n")
+                entries.append(_Entry("local", key, value))
+            _, cleaned, blocked = _plan_config(entries)
+            if cleaned or blocked:
+                keys = ", ".join(dict.fromkeys(cleaned + blocked))
+                notes.append(
+                    f"{path}: a token is in {keys}. It belongs to a {what}. Run "
+                    "`auth configure --path` there, or take the token out yourself."
+                )
+    return notes
 
 
 def _why_keep(path: Path) -> str | None:
@@ -295,10 +351,7 @@ def _remove_credential_files(
     git_dir: Path, common: Path, top: Path | None
 ) -> tuple[list[Path], list[str], bool]:
     """Returns (deleted files, notes on files left in place, whether one held data)."""
-    folders = {git_dir, common}
-    linked = common / "worktrees"
-    if linked.is_dir() and not linked.is_symlink():
-        folders |= {d for d in linked.iterdir() if d.is_dir() and not d.is_symlink()}
+    folders = {git_dir, common, *_linked_git_dirs(common)}
 
     deleted: list[Path] = []
     kept: list[str] = []
@@ -319,8 +372,8 @@ def _remove_credential_files(
     if top is not None and top not in folders:
         for path in _credential_files(top):
             kept.append(f"{path}: rs did not put it there. Check it yourself.")
-    for path in _submodule_credential_files(common):
-        if path.parent not in folders:
+    for folder in _submodule_git_dirs(common):
+        for path in _credential_files(folder):
             kept.append(
                 f"{path}: it belongs to a submodule. Run `auth configure --path` there."
             )
@@ -389,9 +442,10 @@ def configure_auth(
             for s, k, v in entries
             if k == HELPER_KEY and s in ("local", "worktree")
         ]
-        if ours != [("local", ""), ("local", HELPER)] or _helpers_for_github(
-            entries
-        ) != [HELPER]:
+        if ours != [
+            ("local", ""),
+            ("local", HELPER),
+        ] or not _only_ours_for_github(entries):
             if any(s == "worktree" for s, _ in ours):
                 _set_all(worktree, bare, "worktree", HELPER_KEY, [])
             # The empty value first: it drops every helper configured before it (GCM, a
@@ -402,7 +456,7 @@ def configure_auth(
         after = _config_entries(worktree, bare)
     except _GitConfigError as exc:
         return _err(f"{exc} No credential file was deleted.")
-    if _helpers_for_github(after) != [HELPER]:
+    if not _only_ours_for_github(after):
         return _err(
             "Another credential.helper setting comes after the one rs added, so git "
             f"would still use it for {HOST}. Remove it (see `git config --show-origin "
@@ -417,6 +471,9 @@ def configure_auth(
         )
 
     deleted, kept, held_data = _remove_credential_files(git_dir, common, top)
+    others = _tokens_in_other_configs(common)
+    kept += others
+    held_data = held_data or bool(others)
     out = [f"Git asks rs for the {HOST} token when it needs one: {worktree}"]
     out += [f"Deleted: {p}" for p in deleted]
     out += [f"Removed a token from git setting: {k}" for k in cleaned]
@@ -461,6 +518,52 @@ def env_dirs(path: Path) -> list[Path]:
     return list(dict.fromkeys(d.resolve() for d in dirs))
 
 
+def _github_owner(path: Path) -> str | None:
+    """The owner of the checkout's https github.com remotes, if they all have one and
+    the same. Used to pick GITHUB_TOKEN_<OWNER>, so a mix means no pick."""
+    cp = _git(
+        ["config", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$"], path
+    )
+    owners = set()
+    for item in filter(None, cp.stdout.split("\0")):
+        parts = _split(item.partition("\n")[2])
+        if parts is not None and parts.hostname == HOST:
+            owners.add(parts.path.strip("/").partition("/")[0].lower())
+    return owners.pop() if len(owners) == 1 else None
+
+
+def checkout_token(path: Path, real_env: Mapping[str, str]) -> tuple[str | None, str]:
+    """The token git may use in this checkout, or (None, why there is none).
+
+    It comes from the checkout's own .env files (see env_dirs) or else from what the
+    caller really set. Never from the .env of the folder rs happens to run in: the
+    launcher changes directory, so that would be some other repo's token.
+    """
+    from .auth_tokens import is_placeholder_token
+    from .github_api import _load_env_file, resolve_token
+    from .readonly_guard import app_token_keys
+
+    try:
+        envs = [_load_env_file(d / ".env") for d in env_dirs(path)]
+    except (OSError, UnicodeDecodeError):
+        return None, "a .env file could not be read, so there is no token for git."
+    envs.append(dict(real_env))
+    if any(map(app_token_keys, envs)):
+        return None, (
+            "Refused: a GitHub App installation token (ghs_) is configured. "
+            "App tokens are read-only in rs."
+        )
+    owner = _github_owner(path)
+    for env in envs:
+        usable = {k: v for k, v in env.items() if not is_placeholder_token(v)}
+        token = resolve_token(usable, owner=owner)
+        if token and not (token.isascii() and token.isprintable()):
+            return None, "the GitHub token has characters that can't be in a token."
+        if token:
+            return token, ""
+    return None, f"no GitHub token for {path}. Set GH_TOKEN in its .env."
+
+
 def git_credential(operation: str, path: Path, stdin: TextIO, stdout: TextIO) -> int:
     """Answer git's credential request (see gitcredentials(7)).
 
@@ -479,30 +582,10 @@ def git_credential(operation: str, path: Path, stdin: TextIO, stdout: TextIO) ->
     if asked.get("protocol") != "https" or asked.get("host") != HOST:
         return 0
 
-    from .auth_tokens import is_placeholder_token
-    from .github_api import _load_env_file, resolve_token, token_from_repo
-    from .readonly_guard import app_token_keys
-
-    def stop(why: str) -> int:
+    token, why = checkout_token(path, os.environ)
+    if not token:
         print(f"rs: {why}", file=sys.stderr)
         stdout.write("quit=1\n")
         return 0
-
-    dirs = env_dirs(path)
-    try:
-        files = {d: _load_env_file(d / ".env") for d in [*dirs, Path.cwd()]}
-    except (OSError, UnicodeDecodeError):
-        return stop("a .env file could not be read, so there is no token for git.")
-    if any(app_token_keys(env) for env in (os.environ, *files.values())):
-        return stop(
-            "refused, a GitHub App installation token (ghs_) is configured. "
-            "App tokens are read-only in rs."
-        )
-    token = next((t for d in dirs if (t := resolve_token(files[d]))), None)
-    token = token or token_from_repo(path)
-    if not token or is_placeholder_token(token):
-        return stop(f"no GitHub token for {path}. Set GH_TOKEN in its .env.")
-    if not token.isascii() or not token.isprintable():
-        return stop("the GitHub token has characters that can't be in a token.")
     stdout.write(f"username=x-access-token\npassword={token}\n")
     return 0

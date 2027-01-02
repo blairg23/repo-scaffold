@@ -470,6 +470,8 @@ installed `rs` for the token each time git needs it:
 
 - the token comes from the checkout's `.env` (for a worktree or submodule also the `.env` of
   the checkout it belongs to), or else from the environment
+- the `.env` of the folder `rs` runs in doesn't count: that can be another repo's token
+- `GITHUB_TOKEN_<OWNER>` is used when all github.com remotes of the checkout have that owner
 - an empty helper goes first, so no other helper (GCM, a global `store`) is offered the token
 - helpers for other hosts keep working
 - if `rs` is missing or there is no token, git stops with a reason instead of prompting
@@ -478,7 +480,8 @@ It also cleans up what older versions stored in `.git` (#432): `.git-credentials
 `store` helper line, github.com auth headers and tokens inside remote URLs. It names what it
 removed, never the contents. If it found a token, replace that token on GitHub: synced folders
 keep deleted files and old versions. It exits 1 when a token is left that it must not touch by
-itself, such as a file that also has entries for another host.
+itself, such as a file that also has entries for another host, or a token in the
+settings of another worktree or a submodule.
 
 The `.env` itself still holds the token in plain text.
 

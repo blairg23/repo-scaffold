@@ -370,12 +370,20 @@ def _refuse_resolved_app_token(token: str | None, what: str) -> bool:
 
 def _dispatch_configure_auth(auth_path_arg: str | None) -> int:
     """Shared by `auth configure` and the deprecated `workspace configure-auth`."""
-    from .auth_ops import configure_auth
+    from .auth_ops import checkout_token, configure_auth
+    from .github_api import DOTENV_SEEDED_KEYS
 
-    auth_path = Path(auth_path_arg).resolve() if auth_path_arg else None
-    token = _token_for_auth_path(auth_path)
-    if _refuse_resolved_app_token(token, "rs auth configure"):
-        return 2
+    auth_path = Path(auth_path_arg).resolve() if auth_path_arg else Path.cwd()
+    if not auth_path.is_dir():
+        print(f"Not a git repository: {auth_path}", file=sys.stderr)
+        return 1
+    # The same rule as git_credential, so this can't succeed on a token git won't get.
+    # main() has put the .env of the current folder in os.environ: leave that out.
+    real_env = {k: v for k, v in os.environ.items() if k not in DOTENV_SEEDED_KEYS}
+    token, why = checkout_token(auth_path, real_env)
+    if token is None:
+        print(f"Nothing changed: {why}", file=sys.stderr)
+        return 2 if why.startswith("Refused") else 1
     cp = configure_auth(token, path=auth_path)
     if cp.stdout.strip():
         print(cp.stdout.strip())

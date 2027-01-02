@@ -20,6 +20,7 @@ from repo_scaffold.auth_ops import (
 )
 from repo_scaffold.cli import main
 
+OTHER = "ghp_TokenOfAnotherRepo000000000000000"
 TOKEN = "ghp_ExampleSecretValue0123456789abcd"
 OLD = "ghp_OldLeakedValue99999999999999999"
 ASK = "protocol=https\nhost=github.com\n\n"
@@ -302,6 +303,172 @@ def test_git_stops_when_there_is_no_token(repo: Path, rs: Path) -> None:
     said = _git(repo, "credential", "fill", stdin=ASK, ok=False)
 
     assert "no GitHub token" in said and "quit" in said
+
+
+def _configure(path: Path) -> subprocess.CompletedProcess[str]:
+    """Its own process, through the launcher: what it reads must not reach the test."""
+    return subprocess.run(
+        ["rs", "auth", "configure", "--path", str(path)], capture_output=True, text=True
+    )
+
+
+@pytest.fixture()
+def rs_home(rs: Path) -> Path:
+    """The folder rs runs from, like the real one: with its own token in .env."""
+    home = rs.parents[1] / "rs-home"
+    (home / ".env").write_text(f"GH_TOKEN={OTHER}\n")
+    return home
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        None,
+        "GITHUB_TOKEN_SOMEONE=" + TOKEN,
+        "GH_TOKEN=ghp_replace_with_real_token",
+    ],
+)
+def test_the_token_of_the_folder_rs_runs_in_is_never_used(
+    repo: Path, rs_home: Path, env: str | None
+) -> None:
+    configure_auth(TOKEN, path=repo)
+    _git(repo, "remote", "add", "origin", "https://github.com/alice/x.git")
+    (repo / ".env").unlink()
+    if env:
+        (repo / ".env").write_text(env + "\n")
+    before = (repo / ".git" / "config").read_bytes()
+
+    said = _git(repo, "credential", "fill", stdin=ASK, ok=False)
+    cp = _configure(repo)
+
+    assert "no GitHub token" in said and OTHER not in said and TOKEN not in said
+    assert cp.returncode == 1 and "no GitHub token" in cp.stderr
+    assert (repo / ".git" / "config").read_bytes() == before
+
+
+def test_the_callers_real_environment_counts(
+    repo: Path, rs_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / ".env").unlink()
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+
+    assert _configure(repo).returncode == 0
+    assert f"password={TOKEN}\n" in _git(repo, "credential", "fill", stdin=ASK)
+
+
+def test_an_owner_token_is_used_only_when_every_remote_has_that_owner(
+    repo: Path, rs_home: Path
+) -> None:
+    (repo / ".env").write_text(f"GITHUB_TOKEN_ALICE={TOKEN}\n")
+    _git(repo, "remote", "add", "origin", "https://github.com/Alice/x.git")
+
+    assert _configure(repo).returncode == 0
+    assert f"password={TOKEN}\n" in _git(repo, "credential", "fill", stdin=ASK)
+
+    _git(repo, "remote", "add", "upstream", "https://github.com/bob/x.git")
+    said = _git(repo, "credential", "fill", stdin=ASK, ok=False)
+    assert "no GitHub token" in said and "password" not in said
+
+
+def test_configure_refuses_an_app_token_in_the_main_checkouts_env(
+    repo: Path, rs_home: Path, tmp_path: Path
+) -> None:
+    """The guard in main() sees only the --path .env, not the one around it."""
+    _commit(repo)
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", str(linked), "-b", "feature")
+    app = "ghs_appInstallationToken0123456789"
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\nGITHUB_TOKEN={app}\n")
+    before = (repo / ".git" / "config").read_bytes()
+
+    assert _configure(linked).returncode == 2
+    assert (repo / ".git" / "config").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["github.com", "https://", "https://*.com", "https://GitHub.com:443", "*.com"],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_every_way_to_name_github_counts_as_another_helper(
+    repo: Path, rs: Path, tmp_path: Path, pattern: str, empty: bool
+) -> None:
+    """After ours, a helper could save the token and an empty value would drop ours."""
+    creds = _old_setup(repo)
+    saved = tmp_path / "saved"
+    extra = repo / ".git" / "extra"
+    value = "" if empty else f"store --file {saved}"
+    extra.write_text(f'[credential "{pattern}"]\n\thelper = {value}\n')
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    _git(repo, "config", "--worktree", "include.path", str(extra))
+
+    cp = configure_auth(TOKEN, path=repo)
+
+    assert cp.returncode == 1 and "Another credential.helper" in cp.stderr
+    assert creds.exists()
+
+
+@pytest.mark.parametrize("pattern", ["github.com", "https://"])
+def test_a_helper_already_in_the_repos_config_is_not_offered_the_token(
+    repo: Path, rs: Path, tmp_path: Path, pattern: str
+) -> None:
+    saved = tmp_path / "saved"
+    configure_auth(TOKEN, path=repo)
+    _git(repo, "config", f"credential.{pattern}.helper", f"store --file {saved}")
+
+    cp = configure_auth(TOKEN, path=repo)  # puts ours last again
+
+    assert cp.returncode == 0
+    filled = _git(repo, "credential", "fill", stdin=ASK)
+    _git(repo, "credential", "approve", stdin=filled + "\n")
+    assert f"password={TOKEN}" in filled and not saved.exists()
+
+
+@pytest.mark.parametrize("pattern", ["example.com", "http://", "https://example.com"])
+def test_helpers_for_other_hosts_are_fine(repo: Path, rs: Path, pattern: str) -> None:
+    configure_auth(TOKEN, path=repo)
+    _git(repo, "config", f"credential.{pattern}.helper", "cache")
+    before = (repo / ".git" / "config").read_bytes()
+
+    assert configure_auth(TOKEN, path=repo).returncode == 0
+    assert (repo / ".git" / "config").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "worktrees/linked/config.worktree",
+        "config.worktree",
+        "modules/sub/config",
+        "modules/a/modules/b/config.worktree",
+        "worktrees/linked/modules/sub/config",
+    ],
+)
+@pytest.mark.parametrize(
+    "setting",
+    [
+        f'[remote "origin"]\n\turl = https://x:{OLD}@github.com/a/b.git\n',
+        '[http "https://github.com/"]\n\textraheader = Authorization: basic abc\n',
+        "[broken\n",
+    ],
+)
+def test_tokens_in_other_worktrees_and_submodules_are_reported(
+    repo: Path, rs: Path, tmp_path: Path, where: str, setting: str
+) -> None:
+    _commit(repo)
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", str(linked), "-b", "feature")
+    left = repo / ".git" / where
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text(setting)
+
+    cp = configure_auth(TOKEN, path=repo)
+
+    assert cp.returncode == 1 and f"Left in place: {left}" in cp.stderr
+    assert OLD not in cp.stdout + cp.stderr
+    assert left.read_text() == setting
+    left.write_text("[core]\n\tbare = false\n")
+    assert configure_auth(TOKEN, path=repo).returncode == 0
 
 
 def _answer(operation: str, asked: str, path: Path) -> str:

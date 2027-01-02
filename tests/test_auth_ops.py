@@ -65,29 +65,23 @@ def test_auth_configure_is_a_recognised_top_level_command() -> None:
     assert ns.auth_command == "configure"
 
 
-def test_auth_configure_survives_argv_normalisation(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_auth_configure_survives_argv_normalisation(repo: Path) -> None:
     """The real entry point, not just the parser, must route `auth` correctly."""
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     assert main(["auth", "configure", "--path", str(repo)]) == 0
     assert _helpers(repo) == ["", HELPER]
 
 
-def test_deprecated_workspace_alias_still_configures(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
+def test_deprecated_workspace_alias_still_configures(repo: Path) -> None:
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     assert main(["workspace", "configure-auth", "--path", str(repo)]) == 0
     assert _helpers(repo) == ["", HELPER]
 
 
-def test_deprecated_workspace_alias_warns(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("repo_scaffold.cli.token_from_repo", lambda _path, **_kw: TOKEN)
+def test_deprecated_workspace_alias_warns(repo: Path) -> None:
+    (repo / ".env").write_text(f"GH_TOKEN={TOKEN}\n", encoding="utf-8")
 
     with pytest.warns(DeprecationWarning, match="auth configure"):
         main(["workspace", "configure-auth", "--path", str(repo)])
